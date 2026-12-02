@@ -26,8 +26,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
-import config
-from frigate_config import validate_url
+from . import config
+from .frigate_config import validate_url
 
 
 TOKEN_TTL_SEC: Final = 3600

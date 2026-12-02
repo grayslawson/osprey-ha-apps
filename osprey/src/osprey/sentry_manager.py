@@ -26,7 +26,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Mapping
 
-from sentry_runtime import MovementGate, SentryConfig, SentryRuntime
+from .sentry_runtime import MovementGate, SentryConfig, SentryRuntime
 
 log = logging.getLogger("osprey.sentry.manager")
 

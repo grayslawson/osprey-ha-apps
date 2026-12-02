@@ -18,7 +18,7 @@ import time
 from collections.abc import Iterable
 from typing import Final
 
-from firmware import firmware_status, release_of
+from .firmware import firmware_status, release_of
 from unifiwire import discovery as wire
 
 MAX_DATAGRAM: Final = 1500

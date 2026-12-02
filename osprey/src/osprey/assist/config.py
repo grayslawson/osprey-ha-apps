@@ -10,15 +10,16 @@ from typing import Any, Final
 
 from .decide import TaskConfig, parse_task
 from .levers import DEFAULT_LEVERS, build_levers
-from .notify import NotifyConfig, parse_notify
+from .notify import BrokerConfig, NotifyConfig, parse_notify
 from .providers import ProviderConfig, parse_provider
 from .types import MODES, PROBLEMS
 
 DEFAULT_PATH: Final = "/var/lib/osprey-assist/osprey-assist.json"
-TASKS: Final = ("quality.diagnose", "quality.judge", "quality.glare", "quality.blur", "quality.action", "survey.label", "survey.interest", "survey.change")
-SURVEY_TASKS: Final = ("survey.label", "survey.interest", "survey.change")
+TASKS: Final = ("followup.grade", "quality.diagnose", "quality.judge", "quality.glare", "quality.blur", "quality.action", "survey.label", "survey.change", "presets.compose")
+SURVEY_TASKS: Final = ("survey.label", "survey.change")
+RETIRED_TASKS: Final = ("survey.interest",)  # accepted and ignored, so an old config still starts
 CAPABILITIES: Final = ("quality", "patrol", "followup", "presets", "survey")
-IMPLEMENTED: Final = ("quality", "survey")
+IMPLEMENTED: Final = ("quality", "survey", "presets", "patrol", "followup")
 
 
 def _only(raw: Any, allowed: set[str], where: str) -> dict[str, Any]:
@@ -64,6 +65,8 @@ class OspreyLink:
 class Listen:
     bind: str = "127.0.0.1"
     port: int = 8090
+    # A second bearer token for Kestrel: it may only read GET /arrival and GET /survey/frigate.json. Everything else is 403.
+    link_token_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,7 @@ class Storage:
     samples_days: float = 90
     decisions_days: float = 365
     max_frames_mb: int = 2048
+    max_exemplars: int = 50
 
 
 @dataclass(frozen=True)
@@ -82,7 +86,7 @@ class Quality:
     mode: str = "suggest"
     problems: tuple[str, ...] = ("glare", "blur", "under", "over", "noise")
     levers: tuple[str, ...] = ("aeTargetPercent", "brightness", "contrast", "sharpness", "denoise", "hdr",
-                               "zoom_nudge", "night_view")
+                               "zoom_nudge", "night_view", "gain", "shutter", "preset_aim")
     limits: dict[str, dict[str, float]] = field(default_factory=dict)
     periodic_min: float = 10
     settle_sec: float = 3
@@ -103,7 +107,7 @@ class Guardrails:
     max_offset_frac: float = 0.04
     preset_changes_per_day: int = 2
     structural_in_auto: bool = True
-    tracking_hold_sec: float = 15
+    tracking_hold_sec: float = 120
     pending_expire_hours: float = 72
     quiet_hours: tuple[str, ...] = ()
     quiet_isp: bool = False
@@ -120,6 +124,16 @@ class Frigate:
     # Who writes PTZ zones into Frigate: nobody ("off"), Osprey after you accept them in the console ("osprey"), or Kestrel,
     # which fetches them from Survey's API ("kestrel"). One writer per Frigate.
     writer: str = "off"
+    # Where the event heat comes from: Frigate itself, or Kestrel (which serves a Frigate-shaped GET /api/events). With
+    # "kestrel", heat_url is Kestrel's address; heat_key_file is an optional bearer token for it.
+    heat_from: str = "frigate"
+    heat_url: str | None = None
+    heat_key_file: str | None = None
+    # Privacy zones drawn in the console are offered to the Frigate writer as privacy masks, always asking first. With
+    # offer_url set (Kestrel's address) they are posted to Kestrel, which asks in its own UI; otherwise, when Osprey is the
+    # writer, Osprey asks in the console. offer_token_file holds Kestrel's privacy_offers token.
+    offer_url: str | None = None
+    offer_token_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,14 +169,53 @@ class Survey:
     projection: str = "rectilinear"
     panorama_ppd: float = 8
     fov: dict[str, Any] | None = None
-    schedule: Schedule | None = field(default_factory=Schedule)
+    schedule: Schedule | None = None
     frigate: Frigate | None = None
+    schedule_explicit: bool = False  # False: the weekly default applies only once a labelling model and Frigate are set up
 
 
 @dataclass(frozen=True)
 class Privacy:
     redact_names: bool = False
     debug_prompts: bool = False
+
+
+@dataclass(frozen=True)
+class PatrolConfig:
+    labels: dict[str, float] = field(default_factory=lambda: {"person": 1.0, "car": 0.5, "dog": 0.3})
+    min_score: float = 0.5
+    min_dwell_sec: float = 10.0
+    half_life_days: float = 14.0
+    max_change_per_cycle: float = 0.5
+
+
+@dataclass(frozen=True)
+class FollowupConfig:
+    labels: tuple[str, ...] = ("person",)
+    min_score: float = 0.7
+    max_box_frac: float = 0.02       # the subject must fill less than this share of the frame
+    max_away_sec: float = 20.0
+    settle_sec: float = 3.0
+    min_event_age_sec: float = 4.0   # Frigate must have had this long to start tracking it first
+    slow_frac_per_sec: float = 0.01  # centroid speed (share of the frame per second) that still counts as slow
+    target_box_frac: float = 0.25
+    zoom: float = 0.3                # first zoom step, a share of the zoom range, for a subject that needs 8x
+    max_zoom: float = 0.6
+    per_hour: int = 4
+    crop: float = 0.6                # a frame sent to a model is cropped to this central share first
+
+
+@dataclass(frozen=True)
+class FrigateIngest:
+    """Frigate's MQTT feed: events, and whether its autotracker is tracking. Needs its own broker login."""
+
+    broker: BrokerConfig = field(default_factory=BrokerConfig)
+    topic_prefix: str = "frigate"
+    camera_map: dict[str, str] = field(default_factory=dict)      # Osprey camera id -> Frigate camera name
+    detect_size: dict[str, tuple[int, int]] = field(default_factory=dict)  # Frigate camera -> detect width, height
+    gate_on_events: bool = True      # a moving Frigate event on the camera holds Assist's moves back
+    event_fresh_sec: float = 30      # an event not updated in this long no longer counts as in progress
+    active_max_sec: float = 600      # a missed OFF cannot hold Assist back longer than this
 
 
 @dataclass(frozen=True)
@@ -174,12 +227,15 @@ class AssistConfig:
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     tasks: dict[str, TaskConfig] = field(default_factory=lambda: {name: TaskConfig() for name in TASKS})
     quality: Quality = field(default_factory=Quality)
-    modes: dict[str, str] = field(default_factory=lambda: {"quality": "suggest", "patrol": "off",
-                                                          "followup": "off", "presets": "off", "survey": "suggest"})
+    modes: dict[str, str] = field(default_factory=lambda: {"quality": "suggest", "patrol": "observe",
+                                                          "followup": "off", "presets": "suggest", "survey": "suggest"})
     guardrails: Guardrails = field(default_factory=Guardrails)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
     privacy: Privacy = field(default_factory=Privacy)
     survey: Survey = field(default_factory=Survey)
+    frigate: FrigateIngest | None = None
+    patrol: PatrolConfig = field(default_factory=PatrolConfig)
+    followup: FollowupConfig = field(default_factory=FollowupConfig)
 
     @property
     def state_dir(self) -> Path:
@@ -251,7 +307,7 @@ def parse_survey(raw: Any) -> Survey:
             Geometry.from_config(fov)
         except (KeyError, TypeError, ValueError, IndexError):
             raise ValueError('"survey.fov" needs pan_degrees, tilt_degrees, wide [h, v] and tele [h, v], all positive') from None
-    sched: Schedule | None = Schedule()
+    sched: Schedule | None = None
     if "schedule" in r:
         sraw = r["schedule"]
         if sraw is None:
@@ -263,7 +319,8 @@ def parse_survey(raw: Any) -> Survey:
                              _num(s, "every_days", 7, 1, 365, "survey.schedule"))
     frigate: Frigate | None = None
     if r.get("frigate") is not None:
-        f = _only(r["frigate"], {"url", "camera", "api_key_file", "lookback_days", "refresh_min", "half_life_days", "writer"},
+        f = _only(r["frigate"], {"url", "camera", "api_key_file", "lookback_days", "refresh_min", "half_life_days", "writer", "heat_from",
+                                        "heat_url", "heat_key_file", "offer_url", "offer_token_file"},
                   "survey.frigate")
         url = _text(f, "url", None, "survey.frigate")
         if not url or not url.startswith(("http://", "https://")):
@@ -273,11 +330,24 @@ def parse_survey(raw: Any) -> Survey:
             raise ValueError('"survey.frigate.writer" must be off, osprey or kestrel')
         if writer == "osprey" and not f.get("camera"):
             raise ValueError('"survey.frigate.writer": "osprey" needs "survey.frigate.camera", the camera\'s name in Frigate')
+        heat_from = f.get("heat_from", "frigate")
+        if heat_from not in ("frigate", "kestrel"):
+            raise ValueError('"survey.frigate.heat_from" must be frigate or kestrel')
+        heat_url = _text(f, "heat_url", None, "survey.frigate")
+        if heat_from == "kestrel" and not (heat_url and heat_url.startswith(("http://", "https://"))):
+            raise ValueError('"survey.frigate.heat_from": "kestrel" needs "survey.frigate.heat_url", an http or https URL')
+        offer_url = _text(f, "offer_url", None, "survey.frigate")
+        if offer_url and not offer_url.startswith(("http://", "https://")):
+            raise ValueError('"survey.frigate.offer_url" must be an http or https URL')
+        if offer_url and not (f.get("offer_token_file") and f.get("camera")):
+            raise ValueError('"survey.frigate.offer_url" needs "offer_token_file" and "camera" (the camera\'s name in Frigate)')
         frigate = Frigate(url.rstrip("/"), _text(f, "camera", None, "survey.frigate"),
                           _text(f, "api_key_file", None, "survey.frigate"),
                           _num(f, "lookback_days", 14, 1, 365, "survey.frigate"),
                           _num(f, "refresh_min", 60, 5, 1440, "survey.frigate"),
-                          _num(f, "half_life_days", 14, 1, 365, "survey.frigate"), str(writer))
+                          _num(f, "half_life_days", 14, 1, 365, "survey.frigate"), str(writer),
+                          str(heat_from), heat_url.rstrip("/") if heat_url else None, _text(f, "heat_key_file", None, "survey.frigate"),
+                          offer_url.rstrip("/") if offer_url else None, _text(f, "offer_token_file", None, "survey.frigate"))
     return Survey(
         _num(r, "overlap", 0.25, 0.15, 0.6, w), _num(r, "wide_zoom", 0.0, 0, 1, w), (tiles[0], tiles[1]),
         int(_num(r, "max_zoom_ins", 8, 0, 40, w)), _num(r, "zoom_in_max", 0.7, 0, 1, w),
@@ -288,12 +358,75 @@ def parse_survey(raw: Any) -> Survey:
         _num(r, "min_interest", 0.35, 0, 1, w), dwell, str(policy), _flag(r, "enable_patrol", True, w),
         int(_num(r, "keep_maps", 4, 1, 50, w)), _num(r, "frames_days", 7, 0.1, 365, w),
         _num(r, "verify_min_ncc", 0.35, -1, 1, w), str(projection), _num(r, "panorama_ppd", 8, 2, 16, w),
-        fov, sched, frigate)
+        fov, sched, frigate, "schedule" in r)
+
+
+_FOLLOWUP_KEYS = {"mode", "labels", "min_score", "max_box_frac", "max_away_sec", "settle_sec", "min_event_age_sec",
+                  "slow_frac_per_sec", "target_box_frac", "zoom", "max_zoom", "per_hour", "crop"}
+
+
+def parse_followup(raw: Any) -> FollowupConfig:
+    b = _only(raw, _FOLLOWUP_KEYS, "capabilities.followup")
+    w = "capabilities.followup"
+    labels = b.get("labels", list(FollowupConfig.labels))
+    if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x for x in labels):
+        raise ValueError('"capabilities.followup.labels" must be a list of Frigate labels')
+    return FollowupConfig(tuple(labels), _num(b, "min_score", 0.7, 0, 1, w), _num(b, "max_box_frac", 0.02, 0.0005, 0.5, w),
+                          _num(b, "max_away_sec", 20, 5, 60, w), _num(b, "settle_sec", 3, 0, 20, w),
+                          _num(b, "min_event_age_sec", 4, 0, 120, w), _num(b, "slow_frac_per_sec", 0.01, 0, 1, w),
+                          _num(b, "target_box_frac", 0.25, 0.05, 0.8, w), _num(b, "zoom", 0.3, 0.05, 1, w),
+                          _num(b, "max_zoom", 0.6, 0.05, 1, w), int(_num(b, "per_hour", 4, 1, 60, w)),
+                          _num(b, "crop", 0.6, 0.2, 1, w))
+
+
+def parse_patrol(raw: Any) -> PatrolConfig:
+    b = _only(raw, {"mode", "labels", "min_score", "min_dwell_sec", "half_life_days", "max_change_per_cycle"}, "capabilities.patrol")
+    w = "capabilities.patrol"
+    labels = b.get("labels", PatrolConfig().labels)
+    if not isinstance(labels, dict) or not labels or not all(
+            isinstance(k, str) and k and isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 10
+            for k, v in labels.items()):
+        raise ValueError('"capabilities.patrol.labels" maps a Frigate label to a weight above 0, up to 10')
+    return PatrolConfig({k: float(v) for k, v in labels.items()}, _num(b, "min_score", 0.5, 0, 1, w),
+                        _num(b, "min_dwell_sec", 10, 1, 600, w), _num(b, "half_life_days", 14, 0.5, 365, w),
+                        _num(b, "max_change_per_cycle", 0.5, 0, 0.9, w))
+
+
+def parse_frigate(raw: Any, notify: NotifyConfig, cameras: tuple[str, ...]) -> FrigateIngest | None:
+    if raw is None:
+        return None
+    f = _only(raw, {"mqtt", "camera_map", "detect_size", "gate_on_events", "event_fresh_sec", "active_max_sec"}, "frigate")
+    m = _only(f.get("mqtt"), {"host", "port", "username", "password_file", "tls", "topic_prefix"}, "frigate.mqtt")
+    base = notify.broker   # same broker as notifications unless told otherwise; never the same login
+    port = int(_num(m, "port", base.port, 1, 65535, "frigate.mqtt"))
+    prefix = _text(m, "topic_prefix", "frigate", "frigate.mqtt") or "frigate"
+    if prefix.strip("/") != prefix or any(c in prefix for c in "+#"):
+        raise ValueError('"frigate.mqtt.topic_prefix" must be a plain topic prefix such as "frigate"')
+    broker = BrokerConfig(_text(m, "host", base.host, "frigate.mqtt") or base.host, port,
+                          _text(m, "username", None, "frigate.mqtt"), _text(m, "password_file", None, "frigate.mqtt"),
+                          _flag(m, "tls", base.tls, "frigate.mqtt"))
+    cmap = f.get("camera_map", {})
+    if not isinstance(cmap, dict) or not all(isinstance(k, str) and isinstance(v, str) and v and not any(c in v for c in "+#/")
+                                             for k, v in cmap.items()):
+        raise ValueError('"frigate.camera_map" maps an Osprey camera id to a Frigate camera name')
+    if not cmap:
+        raise ValueError('"frigate.camera_map" is needed: say which Frigate camera this Osprey camera is')
+    unknown = set(cmap) - set(cameras)
+    if unknown:
+        raise ValueError(f'"frigate.camera_map" names cameras not in "osprey.cameras": {", ".join(sorted(unknown))}')
+    sizes: dict[str, tuple[int, int]] = {}
+    for name, size in (f.get("detect_size") or {}).items():
+        if not (isinstance(size, list) and len(size) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and v > 0
+                                                                   for v in size)):
+            raise ValueError('"frigate.detect_size" maps a Frigate camera to [width, height]')
+        sizes[str(name)] = (size[0], size[1])
+    return FrigateIngest(broker, prefix, dict(cmap), sizes, _flag(f, "gate_on_events", True, "frigate"),
+                         _num(f, "event_fresh_sec", 30, 1, 3600, "frigate"), _num(f, "active_max_sec", 600, 10, 86400, "frigate"))
 
 
 def parse(raw: Any) -> AssistConfig:
     top = _only(raw, {"enabled", "osprey", "listen", "storage", "providers", "tasks", "capabilities",
-                      "guardrails", "notify", "privacy", "survey"}, "config")
+                      "guardrails", "notify", "privacy", "survey", "frigate"}, "config")
     enabled = _flag(top, "enabled", False, "config")
     o = _only(top.get("osprey"), {"url", "token_file", "cameras"}, "osprey")
     url = _text(o, "url", OspreyLink.url, "osprey") or OspreyLink.url
@@ -304,11 +437,11 @@ def parse(raw: Any) -> AssistConfig:
         raise ValueError('"osprey.cameras" must be a list of camera ids')
     link = OspreyLink(url.rstrip("/"), _text(o, "token_file", OspreyLink.token_file, "osprey") or OspreyLink.token_file,
                       tuple(cams))
-    ls = _only(top.get("listen"), {"bind", "port"}, "listen")
+    ls = _only(top.get("listen"), {"bind", "port", "link_token_file"}, "listen")
     port = _num(ls, "port", 8090, 1, 65535, "listen")
-    listen = Listen(_text(ls, "bind", "127.0.0.1", "listen") or "127.0.0.1", int(port))
+    listen = Listen(_text(ls, "bind", "127.0.0.1", "listen") or "127.0.0.1", int(port), _text(ls, "link_token_file", None, "listen"))
     st = _only(top.get("storage"), {"dir", "frame_store_px", "frames_days", "followup_frames_days", "samples_days",
-                                    "decisions_days", "max_frames_mb"}, "storage")
+                                    "decisions_days", "max_frames_mb", "max_exemplars"}, "storage")
     storage = Storage(
         _text(st, "dir", Storage.dir, "storage") or Storage.dir,
         int(_num(st, "frame_store_px", 1280, 320, 4096, "storage")),
@@ -317,6 +450,7 @@ def parse(raw: Any) -> AssistConfig:
         _num(st, "samples_days", 90, 1, 3650, "storage"),
         _num(st, "decisions_days", 365, 1, 3650, "storage"),
         int(_num(st, "max_frames_mb", 2048, 16, 1_000_000, "storage")),
+        int(_num(st, "max_exemplars", 50, 0, 1000, "storage")),
     )
     providers: dict[str, ProviderConfig] = {}
     given = top.get("providers") or {}
@@ -329,6 +463,8 @@ def parse(raw: Any) -> AssistConfig:
     if not isinstance(given_tasks, dict):
         raise ValueError('"tasks" must be an object')
     for name, item in given_tasks.items():
+        if name in RETIRED_TASKS:
+            continue
         if name not in TASKS:
             raise ValueError(f'unknown task "{name}"; the tasks are {", ".join(TASKS)}')
         tasks[name] = parse_task(name, item)
@@ -341,10 +477,17 @@ def parse(raw: Any) -> AssistConfig:
     unknown = set(caps) - set(CAPABILITIES)
     if unknown:
         raise ValueError(f'unknown capability: {", ".join(sorted(unknown))}')
-    modes = {"quality": "suggest", "patrol": "off", "followup": "off", "presets": "off", "survey": "suggest"}
+    modes = {"quality": "suggest", "patrol": "observe", "followup": "off", "presets": "suggest", "survey": "suggest"}
     for cap, body in caps.items():
         if cap == "quality":
             modes[cap] = _mode(body.get("mode", "suggest") if isinstance(body, dict) else None, "capabilities.quality.mode")
+        elif cap == "followup":
+            b = _only(body, _FOLLOWUP_KEYS, "capabilities.followup")
+            modes[cap] = _mode(b.get("mode", "off"), "capabilities.followup.mode")
+        elif cap == "patrol":
+            b = _only(body, {"mode", "labels", "min_score", "min_dwell_sec", "half_life_days", "max_change_per_cycle"},
+                      "capabilities.patrol")
+            modes[cap] = _mode(b.get("mode", "observe"), "capabilities.patrol.mode")
         else:
             b = _only(body, {"mode"}, f"capabilities.{cap}")
             modes[cap] = _mode(b.get("mode", "off"), f"capabilities.{cap}.mode")
@@ -385,17 +528,20 @@ def parse(raw: Any) -> AssistConfig:
         int(_num(gr, "trials_per_hour", 4, 0, 600, g)), int(_num(gr, "probe_sessions_per_night", 2, 0, 50, g)),
         int(_num(gr, "max_probe_offsets", 8, 1, 24, g)), _num(gr, "max_offset_frac", 0.04, 0.005, 0.10, g),
         int(_num(gr, "preset_changes_per_day", 2, 0, 50, g)), _flag(gr, "structural_in_auto", True, g),
-        _num(gr, "tracking_hold_sec", 15, 1, 3600, g), _num(gr, "pending_expire_hours", 72, 1, 8760, g),
+        _num(gr, "tracking_hold_sec", 120, 1, 3600, g), _num(gr, "pending_expire_hours", 72, 1, 8760, g),
         _hhmm(gr.get("quiet_hours", []), "guardrails.quiet_hours"), _flag(gr, "quiet_isp", False, g),
     )
     pv = _only(top.get("privacy"), {"redact_names", "debug_prompts"}, "privacy")
     privacy = Privacy(_flag(pv, "redact_names", False, "privacy"), _flag(pv, "debug_prompts", False, "privacy"))
-    for name in SURVEY_TASKS:
+    for name in (*SURVEY_TASKS, "followup.grade", "presets.compose"):
         task = tasks[name]
         if task.mode != "rules" and not task.send_frames:
             raise ValueError(f'task "{name}" needs "send_frames": true: a model cannot judge a picture it is not sent')
+    notify = parse_notify(top.get("notify"))
+    patrol = parse_patrol(caps.get("patrol"))
+    followup = parse_followup(caps.get("followup"))
     return AssistConfig(enabled, link, listen, storage, providers, tasks, quality, modes, guardrails,
-                        parse_notify(top.get("notify")), privacy, parse_survey(top.get("survey")))
+                        notify, privacy, parse_survey(top.get("survey")), parse_frigate(top.get("frigate"), notify, link.cameras), patrol, followup)
 
 
 def load(path: str | os.PathLike[str] | None = None) -> AssistConfig:

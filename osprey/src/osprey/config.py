@@ -43,7 +43,7 @@ import os
 from typing import Any, Final
 import re
 
-import ptz
+from . import ptz
 
 DEFAULT_CONFIG_PATH: Final = "osprey.json"
 # Pre-0.9 names, still read when the new default file does not exist.
@@ -257,7 +257,7 @@ def validate_discovery(value: Any) -> None:
     scopes = value.get("scopes", [])
     if not isinstance(scopes, list) or len(scopes) > 16:
         raise ValueError("discovery.scopes must be a list of at most 16 scope URIs")
-    import discovery
+    from . import discovery
     for scope in scopes:
         discovery.validate_scope(scope)
 
@@ -419,7 +419,7 @@ def validate_onvif(value: Any, cameras: list[dict[str, Any]] | None = None) -> N
         raise ValueError(f'"onvif" has unknown keys: {", ".join(sorted(unknown))}')
     if not isinstance(value.get("log_calls", False), bool):
         raise ValueError('"onvif.log_calls" must be a boolean')
-    import identity
+    from . import identity
     parsed = identity.IdentityConfig.from_mapping(value.get("identity"))
     if parsed.mac is not None:
         for item in cameras or []:

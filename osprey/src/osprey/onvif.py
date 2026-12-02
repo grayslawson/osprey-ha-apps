@@ -37,24 +37,27 @@ from typing import Any, Callable, ClassVar, Final, TYPE_CHECKING
 from xml.etree import ElementTree
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from sentry_manager import SentryManager
+    from .sentry_manager import SentryManager
 
-import arbitration
-import discovery
-import identity as device_identity
-import ptz
-from media import BANDWIDTH_WINDOW
-from model import PAN, TILT, ZOOM, Camera, Position, VideoTrack
-from frigate_config import Store
-from principals import (
+from . import arbitration
+from . import discovery
+from .version import get_version
+from . import identity as device_identity
+from . import ptz
+from .media import BANDWIDTH_WINDOW
+from .model import PAN, TILT, ZOOM, Camera, Position, Preset, VideoTrack
+from .frigate_config import Store
+from .principals import (
     ANY_USER, ROLE_ADMIN, ROLE_EVENTS, ROLE_MEDIA, ROLE_PTZ, DigestVerifier, Principal,
     UserDirectory,
 )
-from snapshots import SnapshotCache
-from logbuffer import BUFFER, LogBuffer
-import camera_finder
-import websecurity
-from setup_wizard import SetupError, SetupManager
+from .snapshots import SnapshotCache
+from .logbuffer import BUFFER, LogBuffer
+from . import camera_finder
+from . import media
+from . import websecurity
+from .preview import PreviewHub
+from .setup_wizard import SetupError, SetupManager
 
 ONVIF_PORT: Final = 8000
 DEVICE_PATH: Final = "/onvif/device_service"
@@ -566,6 +569,10 @@ class Backend:
     goto_preset: Callable[[int, int], bool] = lambda _i, _s: False
     set_preset: Callable[[str, int | None], int | None] = lambda _n, _i: None
     remove_preset: Callable[[int], bool] = lambda _i: False
+    # The live frames of one track, by track name, for the browser's WebCodecs player.
+    video_stream: Callable[[str], "media.Stream | None"] = lambda _t: None
+    # Write a set of presets (focus included) to the camera as one unit: None on success, else why not.
+    restore_presets: Callable[[list[Preset]], str | None] = lambda _p: "this backend cannot restore presets"
     # One ChangeIspSettings request on the control channel: True ack, False refused, None silent.
     change_isp: Callable[[dict[str, Any]], bool | None] = lambda _s: False
     refresh_position: Callable[[], bool] = lambda: False
@@ -1318,6 +1325,7 @@ class Services:
             return HTTPStatus.SERVICE_UNAVAILABLE, {"status": "waiting", "camera": False}
         body: dict[str, object] = {
             "status": "ok",
+            "version": get_version(),
             "camera": True,
             "camera_connected": self.backend.camera_connected(),
             "adopted": camera.adopted,
@@ -3262,51 +3270,56 @@ class _Handler(BaseHTTPRequestHandler):
             return
         server = self.server
         assert isinstance(server, OnvifServer)
-        preview_lock = server.preview_lock(getattr(self, "_active_camera_id", None))
-        if not preview_lock.acquire(blocking=False):
-            self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"preview busy", "text/plain")
-            return
         uri = self.services.backend.stream_uri(token)
         # The RTSP server is Osprey's own local process; loopback avoids routing
         # the preview through the LAN and keeps this endpoint independent of the
         # advertised client-facing hostname.
-        try:
+        base = f"{getattr(self, '_active_camera_id', None)}/{token}"
+
+        def join() -> tuple[str, Any]:
+            """A viewer on the feed for the privacy filter that applies right now."""
+            zone_key, zone_filter = server.web.privacy_filter(self.services)
             parts = urlsplit(uri)
-            if parts.scheme == "rtsp" and parts.port is not None:
-                uri = parts._replace(netloc=f"127.0.0.1:{parts.port}").geturl()
-            process = subprocess.Popen(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-                 "-i", uri, "-an", "-vf", "fps=5,scale=640:-2", "-f", "mpjpeg", "-q:v", "6", "pipe:1"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            )
+            source = parts._replace(netloc=f"127.0.0.1:{parts.port}").geturl() if parts.scheme == "rtsp" and parts.port is not None else uri
+            scale = "fps=5,scale=640:-2"
+            viewer = server.previews.join(
+                f"{base}/{zone_key}",
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-i", source, "-an",
+                 "-vf", f"{zone_filter},{scale}" if zone_filter else scale,
+                 "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "6", "pipe:1"])
+            return zone_key, viewer
+
+        try:
+            zone_key, viewer = join()
         except (OSError, ValueError):
-            preview_lock.release()
             self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"preview unavailable", "text/plain")
             return
-        server._preview_processes.add(process)
+        if viewer is None:
+            self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"preview busy", "text/plain")
+            return
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            assert process.stdout is not None
-            while True:
-                chunk = process.stdout.read(64 * 1024)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+            while (frame := viewer.next()) is not None or not viewer.closed:
+                if server.web.privacy_filter(self.services)[0] != zone_key:
+                    # The head moved or a zone changed: switch to the feed that hides what must be hidden.
+                    viewer.leave()
+                    zone_key, viewer = join()
+                    if viewer is None:
+                        return
+                    continue
+                if frame is None:
+                    continue  # nothing new yet; keep the connection
+                self.wfile.write(b"--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(frame)
+                                 + frame + b"\r\n")
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            server._preview_processes.discard(process)
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-            preview_lock.release()
+            if viewer is not None:
+                viewer.leave()
 
     def do_POST(self) -> None:  # noqa: N802 - name fixed by http.server
         if self._web("POST"):
@@ -3661,23 +3674,16 @@ class OnvifServer(ThreadingHTTPServer):
             self.services.auth = auth
         self.registry = registry
         self._preview_processes: set[subprocess.Popen[bytes]] = set()
-        self._preview_locks: dict[str | None, threading.Lock] = {None: threading.Lock()}
-        # Compatibility for integrations/tests that inspect the single-camera lock.
-        self._preview_lock = self._preview_locks[None]
+        self.previews = PreviewHub(self._preview_processes)
         super().__init__((bind_host, port), _Handler)
         self._thread: threading.Thread | None = None
         # Imported lazily: webapi builds on this module's types.
-        from webapi import WebApp
+        from .webapi import WebApp
         self.web = WebApp(self)
 
     @property
     def port(self) -> int:
         return int(self.server_address[1])
-
-    def preview_lock(self, camera_id: str | None) -> threading.Lock:
-        if camera_id is None:
-            return self._preview_locks[None]
-        return self._preview_locks.setdefault(camera_id, threading.Lock())
 
     def start(self) -> None:
         log.info("onvif listening on :%d%s", self.port, DEVICE_PATH)

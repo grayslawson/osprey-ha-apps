@@ -23,7 +23,7 @@ import os
 from pathlib import Path
 from typing import Final
 
-import logbuffer
+from . import logbuffer
 
 DEFAULT_MAX_BYTES: Final = 5 * 1024 * 1024
 DEFAULT_BACKUP_COUNT: Final = 3

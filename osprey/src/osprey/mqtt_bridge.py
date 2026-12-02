@@ -30,8 +30,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
-import arbitration
-from sentry_runtime import MovementGate
+from . import arbitration
+from .sentry_runtime import MovementGate
 
 log = logging.getLogger("osprey.mqtt")
 

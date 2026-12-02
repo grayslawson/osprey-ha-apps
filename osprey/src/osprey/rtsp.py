@@ -48,9 +48,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Collection, Final, Iterator, cast
 
-import media
-import videofmt
-from principals import ROLE_MEDIA, DigestVerifier, Network, Principal, peer_in
+from . import media
+from . import videofmt
+from .principals import ROLE_MEDIA, DigestVerifier, Network, Principal, peer_in
 
 RTSP_PORT: Final = 8554
 VIDEO_PAYLOAD_TYPE: Final = 96

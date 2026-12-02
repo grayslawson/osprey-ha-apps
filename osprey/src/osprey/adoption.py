@@ -13,9 +13,9 @@ import logging
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-import ptz
+from . import ptz
 from unifiwire.envelope import CONTROLLER, Envelope, Ids, reply_to, request
-from model import Camera, Codec, VideoTrack
+from .model import Camera, Codec, VideoTrack
 
 log = logging.getLogger("osprey.adopt")
 

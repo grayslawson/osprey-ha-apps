@@ -2,7 +2,7 @@
 
 They run on the restarted daemon behind the normal admin session and CSRF
 token (``/api/v1/setup/...``), so they also work later from the console.
-Adopting is what ``osprey/manage.sh`` does: log in to the camera's HTTPS API
+Adopting is what ``osprey manage`` does: log in to the camera's HTTPS API
 and point it at this controller's control port.
 """
 
@@ -20,9 +20,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-import frigate_setup
-import manage
-from frigate_config import validate_url
+from . import frigate_setup
+from . import manage
+from .frigate_config import validate_url
 
 log = logging.getLogger("osprey.onboarding")
 

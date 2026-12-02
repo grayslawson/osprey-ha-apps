@@ -39,7 +39,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any, Final
 
-from controller import CONTROL_PORT
+from .controller import CONTROL_PORT
 
 LOGIN_PATH: Final = "/api/1.2/login"
 MANAGE_PATH: Final = "/api/1.2/manage"

@@ -31,6 +31,7 @@ class Camera(Protocol):
     def sentry(self) -> dict[str, Any]: ...
     def snapshot(self) -> bytes: ...
     def presets(self) -> list[dict[str, Any]]: ...
+    def privacy(self) -> dict[str, Any]: ...
     def goto(self, token: int) -> None: ...
     def move_relative(self, pan: float = 0.0, tilt: float = 0.0, zoom: float = 0.0) -> None: ...
     def move_absolute(self, pan: float | None = None, tilt: float | None = None,
@@ -39,7 +40,10 @@ class Camera(Protocol):
     def delete_preset(self, token: int) -> None: ...
     def set_tour(self, points: list[dict[str, Any]], enabled: bool | None = None) -> None: ...
     def set_dwell(self, dwell: dict[str, float], ttl_sec: float) -> None: ...
+    def clear_dwell(self) -> None: ...
+    def center(self, x: float, y: float, zoom: float = 0.0) -> None: ...
     def save_preset(self, name: str) -> dict[str, Any]: ...
+    def update_preset(self, token: int) -> None: ...
     def set_night_view(self, point: str, preset: str | None) -> None: ...
     def hold(self, seconds: float, reason: str) -> bool: ...
     def release(self) -> None: ...
@@ -101,6 +105,9 @@ class OspreyClient:
     def presets(self) -> list[dict[str, Any]]:
         return list(self._call("GET", self._cam("/presets")).get("presets", []))
 
+    def privacy(self) -> dict[str, Any]:
+        return dict(self._call("GET", self._cam("/privacy")))
+
     def goto(self, token: int) -> None:
         self._call("POST", self._cam(f"/presets/{int(token)}/goto"), {})
 
@@ -132,6 +139,13 @@ class OspreyClient:
     def set_dwell(self, dwell: dict[str, float], ttl_sec: float) -> None:
         self._call("POST", self._cam("/sentry/dwell"), {"dwell_sec": dwell, "ttl_sec": ttl_sec})
 
+    def center(self, x: float, y: float, zoom: float = 0.0) -> None:
+        """Put the point (x right, y up, each -1 to 1 from the middle of the frame) in the middle, then zoom by ``zoom``."""
+        self._call("POST", self._cam("/ptz/center"), {"x": round(x, 4), "y": round(y, 4), "zoom": round(zoom, 4)})
+
+    def clear_dwell(self) -> None:
+        self._call("DELETE", self._cam("/sentry/dwell"))
+
     def isp(self, settings: dict[str, float]) -> bool | None:
         reply = self._call("POST", self._cam("/isp"), settings)
         acked = reply.get("acked")
@@ -139,6 +153,10 @@ class OspreyClient:
 
     def save_preset(self, name: str) -> dict[str, Any]:
         return dict(self._call("POST", self._cam("/presets"), {"name": name}).get("preset") or {})
+
+    def update_preset(self, token: int) -> None:
+        """Store the camera's current position (and the focus it has found) in a preset that already exists."""
+        self._call("PUT", self._cam(f"/presets/{int(token)}"), {})
 
     def set_night_view(self, point: str, preset: str | None) -> None:
         """Set (or clear) one patrol point's night view. The rest of the tour is sent back unchanged."""

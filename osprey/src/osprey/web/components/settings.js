@@ -1,6 +1,8 @@
 import { useState } from "preact/hooks";
 import { html } from "./html.js";
-import { Card } from "./common.js";
+import { confirmAction } from "./confirm.js";
+import { Card, Help } from "./common.js";
+import { BackupCard } from "./backup.js";
 import { act, refreshState } from "../actions.js";
 import { cameraPath, put } from "../api.js";
 import { cam, session, snapshot } from "../store.js";
@@ -33,17 +35,19 @@ function FrigateForm({ frigate }) {
 
 function CodecSelect({ track }) {
   async function change(event) {
-    const codec = event.currentTarget.value;
-    const confirmed = window.confirm(
-      `Change ${track.name} to ${codec}? Clients connected to this stream may reconnect.`);
+    const select = event.currentTarget; // currentTarget is cleared after the first await
+    const codec = select.value;
+    const confirmed = await confirmAction({
+      title: "Change codec?", confirmLabel: "Change codec",
+      message: `Change ${track.name} to ${codec}? Clients connected to this stream may reconnect.` });
     if (!confirmed) {
-      event.currentTarget.value = track.codec;
+      select.value = track.codec;
       return;
     }
     const result = await act(put(cameraPath(cam.value, `/tracks/${encodeURIComponent(track.name)}`), { codec }),
       `${track.name} is now ${codec}.`);
     if (result) await refreshState().catch(() => {});
-    else event.currentTarget.value = track.codec;
+    else select.value = track.codec;
   }
   return html`
     <label>${track.name} codec
@@ -70,6 +74,17 @@ export function SettingsPage() {
           : html`<p class="muted">No camera is connected yet.</p>`}
       </${Card}>
 
+      <${Card} id="frigate-title" title="Frigate" actions=${html`<${Help} term="the Frigate address" doc="frigate-connection.md">Osprey uses this address to read and write Frigate settings for autotracking and Assist. It is the address of the Frigate web interface, not of the camera.</${Help}>`}>
+        <${FrigateForm} frigate=${state ? state.frigate : null} />
+      </${Card}>
+
+      <${Card} id="backup-title" title="Backup and restore">
+        <${BackupCard} />
+      </${Card}>
+
+      <details class="advanced">
+        <summary>Advanced: video tracks and access</summary>
+        <div class="grid">
       <${Card} id="tracks-title" title="Video tracks"
         actions=${html`<span class="muted">Changes ask for confirmation</span>`}>
         ${camera && camera.tracks && camera.tracks.length
@@ -77,13 +92,11 @@ export function SettingsPage() {
           : html`<p class="muted">No tracks reported.</p>`}
       </${Card}>
 
-      <${Card} id="frigate-title" title="Frigate">
-        <${FrigateForm} frigate=${state ? state.frigate : null} />
-      </${Card}>
-
       <${Card} id="access-title" title="Access">
         <p>Sign-in mode: <span class="mono">${value ? value.mode : "unknown"}</span></p>
         <p class="muted">Sign out from the header when you use a shared browser.</p>
       </${Card}>
+        </div>
+      </details>
     </div>`;
 }

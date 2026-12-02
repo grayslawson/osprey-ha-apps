@@ -21,8 +21,9 @@ from . import evalcmd
 from .client import OspreyClient
 from .decide import Decider
 from .engine import Engine
+from .frigate_events import FrigateEvents
 from .notify import MqttAdapter, Notifier, PahoAdapter
-from .providers import build_provider
+from .providers import build_provider, debug_prompts
 from .server import AssistServer
 from .signals import Signals
 from .store import Store
@@ -34,9 +35,13 @@ def build(cfg: config_mod.AssistConfig, *, adapter: MqttAdapter | None = None) -
     """Wire the pieces together. Nothing is started."""
     store = Store(cfg.state_dir)
     providers = {name: build_provider(name, p) for name, p in cfg.providers.items()}
+    if cfg.privacy.debug_prompts:
+        for provider in providers.values():
+            debug_prompts(provider, cfg.state_dir / "prompts.jsonl")
     decider = Decider(cfg.tasks, providers, store.log_call, cfg.privacy.redact_names)
     cameras = {cid: OspreyClient(cfg.osprey.url, cfg.osprey.token_file, cid) for cid in cfg.osprey.cameras}
-    engine = Engine(cfg, store, cameras, decider, signals=Signals(cfg.tasks, providers, store.log_call))  # type: ignore[arg-type]  # OspreyClient implements Camera
+    frigate = FrigateEvents(cfg.frigate) if cfg.frigate else None
+    engine = Engine(cfg, store, cameras, decider, signals=Signals(cfg.tasks, providers, store.log_call), frigate=frigate)  # type: ignore[arg-type]  # OspreyClient implements Camera
     notifier: Notifier | None = None
     if cfg.notify.mqtt or cfg.notify.ntfy.url:
         from .notify import Callbacks
@@ -57,6 +62,12 @@ def build(cfg: config_mod.AssistConfig, *, adapter: MqttAdapter | None = None) -
         def start_survey() -> None:
             engine.survey.start(next(iter(engine.cams)), "manual")
 
+        def on_camera(action: str, camera: str) -> None:
+            if action == "check":
+                engine.check(camera, "manual")
+            else:
+                engine.survey.start(camera, "manual")
+
         mqtt_adapter = adapter
         if mqtt_adapter is None and cfg.notify.mqtt:
             try:
@@ -65,9 +76,9 @@ def build(cfg: config_mod.AssistConfig, *, adapter: MqttAdapter | None = None) -
                 log.warning("MQTT is off: %s", exc)
         notifier = Notifier(cfg.notify, mqtt_adapter,
                             Callbacks(decide, engine.set_enabled, engine.set_mode, check_now, newest, start_survey,
-                                      engine.survey.cancel), store.frame)
+                                      engine.survey.cancel, on_camera), store.frame, cameras=list(engine.cams))
         engine.notifier = notifier
-    server = AssistServer((cfg.listen.bind, cfg.listen.port), engine, cfg.osprey.token_file)
+    server = AssistServer((cfg.listen.bind, cfg.listen.port), engine, cfg.osprey.token_file, cfg.listen.link_token_file)
     return engine, server, notifier
 
 
@@ -233,11 +244,6 @@ def _run(cfg: config_mod.AssistConfig) -> int:
         print("Assist is off. Set \"enabled\": true in osprey-assist.json to run it.", file=sys.stderr)
         return 2
     engine, server, notifier = build(cfg)
-    try:
-        from version import get_version  # osprey/version.py, a plain module beside this package
-        engine.version = get_version()
-    except ImportError:
-        engine.version = ""
     done = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: done.set())

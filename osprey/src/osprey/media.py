@@ -25,7 +25,7 @@ from typing import Final, Iterator
 
 from unifiwire import flv
 from unifiwire import hevc
-import videofmt
+from . import videofmt
 
 INGEST_PORT: Final = 7550
 MJPEG_PORT: Final = 7551

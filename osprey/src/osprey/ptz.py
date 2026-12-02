@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Final
 
-from model import AxisRange, Camera, Position, Preset
+from .model import AxisRange, Camera, Position, Preset
 
 PRESET: Final = "Preset"
 ENABLE_PTZ: Final = "EnablePtzControl"

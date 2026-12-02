@@ -7,6 +7,7 @@ gives up until the next trigger.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -14,11 +15,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from .. import version as _v
+from . import compose as compose_mod
 from . import metrics as metrics_mod
 from .client import Camera, OspreyError
-from .config import AssistConfig
+from .config import IMPLEMENTED, AssistConfig
 from .decide import Decider, DiagnoseContext, JudgeContext
 from .detect import Baselines, Detector
+from .frigate_events import FrigateEvent, FrigateEvents
+from .followup import Followup, box_geometry
+from .patrol import SmartPatrol
+from .privacy_offer import PrivacyOffers
 from .levers import GUARDS, TARGET, Lever, build_levers, candidates, next_value, ranges
 from .signals import Signals
 from .store import Store
@@ -30,12 +37,25 @@ log = logging.getLogger("osprey.assist")
 RULES_MIN_CONFIDENCE: Final = 0.5
 HOLD_SEC: Final = 45.0           # one trial step; renewed while a longer sequence runs
 POLL_SEC: Final = 3.0
+PRESET_WRITES_PER_HOUR: Final = 3   # more automatic ISP writes than this to one preset in an hour freezes it
+FROZEN_WARNING: Final = ("Assist changed this view's settings several times in the last hour, so it has stopped applying "
+                         "changes here by itself until the scene changes. Approve this one only if it looks right.")
 ARRIVAL_GAP_SEC: Final = 300.0   # at most one arrival check per preset in this time
 SCENE_HOLD_SEC: Final = 120.0    # a day/night change must hold this long, as in the patrol
 PARK_TOLERANCE: Final = 0.012    # normalised distance that still counts as "at that preset"
 # A guard metric must also move by at least this much before it counts as worse: small numbers jitter.
 GUARD_FLOOR: Final = {"noise": 0.5, "luma": 8.0, "clip_hi": 0.02, "clip_lo": 0.02, "sharp": 10.0}
 STATUSES_OPEN: Final = ("pending", "applied")
+AF_SETTLE_SEC: Final = 6.0       # give the camera's autofocus time to settle before measuring
+AIM_SHARP_KEEP: Final = 0.9      # a re-aimed preset must stay at least this sharp, measured before and after
+AIM_MIN_SAMPLES: Final = 20      # lasting glare: at least this many samples in 14 days, spread over 3 days or more
+AIM_GLARE: Final = 0.02
+AIM_SHARE: Final = 0.6
+AIM_PEOPLE_MIN: Final = 30       # activity re-aim: at least this many person sightings at the preset in 14 days ...
+AIM_PEOPLE_DAYS: Final = 3       # ... spread over at least this many days
+AIM_OFF: Final = 0.15            # ... with the median further than this share of the picture from the middle
+AIM_WARNING: Final = ("Frigate zones and masks drawn for this view will sit a little off after the re-aim. Frigate caches "
+                      "presets: restart it or re-save its ONVIF settings to see the new one. Undo puts the preset back.")
 FRIGATE_WARNING: Final = ("Frigate zones and masks drawn for the day view will sit a little off at night. "
                           "Frigate caches presets: restart it or re-save its ONVIF settings to see the new one.")
 
@@ -49,7 +69,7 @@ def _plan_moves(steps: list[dict[str, Any]]) -> bool:
 
     Quiet hours stop moves. They stop setting changes too, but only when ``guardrails.quiet_isp`` is set.
     """
-    return any(step.get("lever") in ("night_view", "zoom_nudge") for step in steps)
+    return any(step.get("lever") in ("night_view", "zoom_nudge", "preset_aim", "touch_focus") for step in steps)
 
 
 @dataclass
@@ -66,14 +86,19 @@ class _Cam:
     last_arrival_check: dict[str, float] = field(default_factory=dict)
     reason: str = ""
     survey: bool = False   # a survey owns the camera: quality checks wait
+    arrival_reason: str = "patrol"
+    last_preset: str | None = None
+    sentry_hold: float = 0.0   # the patrol's own tracking_hold_sec, read from its config
 
 
 class Engine:
     def __init__(self, cfg: AssistConfig, store: Store, cameras: dict[str, Camera], decider: Decider,
                  *, notifier: Any = None, clock: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep, signals: Signals | None = None) -> None:
+                 sleep: Callable[[float], None] = time.sleep, signals: Signals | None = None,
+                 frigate: FrigateEvents | None = None) -> None:
         self.cfg, self.store, self.decider, self.notifier = cfg, store, decider, notifier
         self.signals = signals
+        self.frigate = frigate
         self.clock, self.sleep = clock, sleep
         self.cams = {cid: _Cam(cid, cam) for cid, cam in cameras.items()}
         self.levers: dict[str, Lever] = build_levers(list(cfg.quality.levers), cfg.quality.limits)
@@ -81,8 +106,19 @@ class Engine:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_cleanup = 0.0
-        self.version = ""
+        self.version = _v.get_version()
         self.survey = SurveyService(self)
+        self.patrol = SmartPatrol(self)
+        self.privacy = PrivacyOffers(self)
+        self.followup = Followup(self)
+        if frigate is not None:
+            frigate.listen(self.patrol.on_event)
+            frigate.listen(self.followup.on_event)
+            frigate.listen(self.on_person)
+        self._arrival_cbs: list[Callable[[dict[str, Any]], None]] = []
+        self._changed_cbs: list[Callable[[dict[str, Any]], None]] = []
+        self.last_events: dict[str, dict[str, dict[str, Any]]] = {}   # camera -> {"arrival": ev, "changed": ev}
+        self._seq: dict[str, int] = {}
 
     # ------------------------------------------------------------ settings
     @property
@@ -111,6 +147,7 @@ class Engine:
             with cs.lock:
                 try:
                     cs.camera.release()
+                    self.patrol.release(cs)
                     home = self.store.get(f"home:{cs.id}", {})
                     if home:
                         self._write_isp(cs, {k: v for k, v in home.items()})
@@ -119,11 +156,18 @@ class Engine:
 
     # --------------------------------------------------------------- loop
     def start(self) -> None:
+        if self.frigate is not None:
+            try:
+                self.frigate.start()
+            except Exception as exc:  # noqa: BLE001 - without the feed Assist still works on Osprey's own signals
+                log.warning("Frigate MQTT feed not started (%s)", type(exc).__name__)
         self._thread = threading.Thread(target=self._run, name="assist", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        if self.frigate is not None:
+            self.frigate.stop()
         if self._thread is not None:
             self._thread.join(timeout=5)
 
@@ -144,6 +188,7 @@ class Engine:
         now = self.clock()
         self.expire_pending()
         self.survey.housekeeping()
+        self.privacy.tick(now)
         if now - self._last_cleanup > 3600:
             self._last_cleanup = now
             s = self.cfg.storage
@@ -158,7 +203,7 @@ class Engine:
         contradicts it; otherwise it is reverted. No hold or dwell outlives the process (they expire).
         """
         for row in self.store.decisions(statuses=("applied",), limit=200):
-            if self.clock() - row["ts"] > 86400:
+            if row["capability"] != "patrol" and self.clock() - row["ts"] > 86400:
                 self._finish(row["id"], keep=True, reason="verified late, no contrary evidence")
 
     # ---------------------------------------------------------------- tick
@@ -171,8 +216,8 @@ class Engine:
             here = (state.get("ptz") or {}).get("position")
             if here:  # where the camera is, so a Frigate event can be placed on the survey map later
                 self.survey.db.log_position(cam_id, float(here["pan"]), float(here["tilt"]), float(here["zoom"]))
-            if self.mode() == "off":
-                return
+            sentry = cs.camera.sentry()
+            self._learn_hold(cs, sentry)
             signals = state.get("assist_signals") or {}
             ptz = state.get("ptz") or {}
             now = self.clock()
@@ -181,24 +226,34 @@ class Engine:
                 cs.last_scene, cs.scene_since = scene, now
             elif scene != cs.last_scene:
                 cs.last_scene, cs.scene_since = scene, now
+                cs.arrival_reason = "scene"
                 cs.arrival_at = now  # a new scene is like arriving again: profile, then check
-            sentry = cs.camera.sentry()
+            self.patrol.tick(cs, state, sentry, scene)
+            self.followup.tick(cs, state, sentry)
+            quality = self.mode() != "off"   # arrival events go out even when quality checks are off
             moves = (sentry.get("state") or {}).get("moves")
             if moves is not None and moves != cs.last_moves:
                 cs.last_moves, cs.arrival_at = int(moves), now
+                cs.arrival_reason = "patrol" if (sentry.get("state") or {}).get("point") else "manual"
             idle = ptz.get("status") == "IDLE"
             settled_at = cs.arrival_at
             if settled_at is not None and idle and now - settled_at >= self.cfg.quality.settle_sec \
                     and now - cs.scene_since >= 0:
                 cs.arrival_at = None
-                self._arrived(cs, state, sentry, scene)
+                self._arrived(cs, state, sentry, scene, quality)
                 return
-            if idle and now - cs.last_check >= self.cfg.quality.periodic_min * 60 \
+            if quality and idle and now - cs.last_check >= self.cfg.quality.periodic_min * 60 \
                     and not (sentry.get("state") or {}).get("enabled"):
                 self.check(cam_id, "periodic")
 
-    def _arrived(self, cs: _Cam, state: dict[str, Any], sentry: dict[str, Any], scene: str) -> None:
+    def _arrived(self, cs: _Cam, state: dict[str, Any], sentry: dict[str, Any], scene: str, quality: bool = True) -> None:
         preset = self._preset_name(state, sentry)
+        self._emit(cs.id, "arrival", {"preset": preset, "previous": cs.last_preset, "scene": scene,
+                                      "reason": cs.arrival_reason})
+        cs.last_preset = preset
+        cs.arrival_reason = "patrol"
+        if not quality:
+            return
         if self._gate(cs, state) is None:
             self._apply_profile(cs, preset, scene)
         self.verify_visit(cs.id, preset, scene)
@@ -207,20 +262,49 @@ class Engine:
             cs.last_arrival_check[preset] = self.clock()
             self.check(cs.id, "arrival")
 
+    # ------------------------------------------------- arrival / change events
+    def on_arrival(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        """Call ``callback(event)`` each time the camera settles at a preset. Events carry a per-camera ``seq``."""
+        self._arrival_cbs.append(callback)
+
+    def on_preset_changed(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        """Call ``callback(event)`` when a preset's pose or zoom was edited (by Assist or an operator)."""
+        self._changed_cbs.append(callback)
+
+    def emit_preset_changed(self, cam_id: str, preset: str, reason: str) -> None:
+        self._emit(cam_id, "changed", {"preset": preset, "reason": reason})
+
+    def _emit(self, cam_id: str, kind: str, body: dict[str, Any]) -> None:
+        self._seq[cam_id] = seq = self._seq.get(cam_id, 0) + 1
+        event = {"camera": cam_id, "ts": self.clock(), "seq": seq, **body}
+        if kind == "arrival":
+            event["frigate_camera"] = self.frigate_camera(cam_id)
+        self.last_events.setdefault(cam_id, {})[kind] = event
+        for cb in list(self._arrival_cbs if kind == "arrival" else self._changed_cbs):
+            try:
+                cb(event)
+            except Exception:  # noqa: BLE001 - a subscriber must not stop the engine
+                log.exception("assist: %s subscriber failed", kind)
+        if self.notifier is not None:
+            try:
+                self.notifier.publish_event(cam_id, "preset_arrival" if kind == "arrival" else "preset_changed", event)
+            except Exception:  # noqa: BLE001
+                log.exception("assist: event publish failed")
+
     def _preset_name(self, state: dict[str, Any], sentry: dict[str, Any]) -> str:
-        point = (sentry.get("state") or {}).get("point")
-        if point:
-            return str(point)
+        """The preset the camera is at. Where it points wins over the patrol's last stop, which a manual goto leaves behind."""
         here = (state.get("ptz") or {}).get("position") or {}
-        for preset in state.get("presets") or []:
+        presets = state.get("presets") or []
+        for preset in presets:
             pos = preset.get("position") or {}
             if all(abs(float(pos.get(k, 9)) - float(here.get(k, -9))) <= PARK_TOLERANCE for k in ("pan", "tilt", "zoom")):
                 return str(preset.get("name"))
-        return "(free)"
+        point = (sentry.get("state") or {}).get("point")
+        return str(point) if point and not presets else "(free)"
 
     # ---------------------------------------------------------------- gate
     def _gate(self, cs: _Cam, state: dict[str, Any], *, moves: bool = False, write: bool = False,
-              quiet: bool = True) -> str | None:
+              quiet: bool = True, ignore_events: frozenset[str] = frozenset()) -> str | None:
         """Why Assist must stand down right now, or None. Frigate and people always win.
 
         ``moves`` is a call that turns the camera, ``write`` a call that only changes a setting.
@@ -228,8 +312,12 @@ class Engine:
         """
         sig = state.get("assist_signals") or {}
         age = sig.get("auto_active_age_sec")
-        if age is not None and float(age) < self.cfg.guardrails.tracking_hold_sec:
+        hold = self.hold_sec(cs)
+        if age is not None and float(age) < hold:
             return "Frigate is tracking"
+        if self.frigate is not None and (fcam := self.frigate_camera(cs.id)):
+            if why := self.frigate.busy(fcam, hold, ignore_events):
+                return why
         if float(sig.get("manual_hold_remaining_sec") or 0) > 0:
             return "a person is controlling the camera"
         owner = sig.get("lease_owner")
@@ -243,6 +331,20 @@ class Engine:
             if write and self.cfg.guardrails.quiet_isp:
                 return "quiet hours"
         return None
+
+    def frigate_camera(self, cam_id: str) -> str | None:
+        return self.cfg.frigate.camera_map.get(cam_id) if self.cfg.frigate else None
+
+    def hold_sec(self, cs: _Cam) -> float:
+        """How long after Frigate's last move Assist keeps clear: the longer of its own setting and the patrol's."""
+        return max(self.cfg.guardrails.tracking_hold_sec, cs.sentry_hold)
+
+    @staticmethod
+    def _learn_hold(cs: _Cam, sentry: dict[str, Any]) -> None:
+        try:
+            cs.sentry_hold = float((sentry.get("config") or {}).get("tracking_hold_sec") or 0)
+        except (TypeError, ValueError):
+            pass
 
     def _quiet(self) -> bool:
         t = time.localtime(self.clock())
@@ -270,9 +372,16 @@ class Engine:
                                           ("probe", "probes", g.probe_sessions_per_night, 43200),
                                           ("preset", "preset_changes", g.preset_changes_per_day, 86400)):
             out[name] = {"used": self.store.spent(cam_id, kind, window), "limit": limit}
-        total = sum(p.budget.max_per_hour for p in self.decider.providers.values()) if self.decider.providers else 0
-        out["model_calls"] = {"used": self.store.calls_today(), "limit": total}
+        m = self.model_budget()
+        out["model_calls"] = {"used": m["used"], "limit": m["limit"]}
         return out
+
+    def model_budget(self) -> dict[str, int]:
+        """The one source of truth for model-call counts: the providers' own sliding-window ``Budget``s, which are what
+        actually refuse calls. ``used`` and ``limit`` are per day (so they compare), ``left`` also honours the hourly cap.
+        The ``model_calls`` table is an audit log (also counts survey/eval calls and survives restarts), not a budget."""
+        bs = [p.budget for p in self.decider.providers.values()]
+        return {"used": sum(b.calls_today for b in bs), "limit": sum(b.max_per_day for b in bs), "left": sum(b.left for b in bs)}
 
     # --------------------------------------------------------------- shadow
     def _shadow(self, cs: _Cam) -> dict[str, float]:
@@ -319,6 +428,8 @@ class Engine:
             raise Refused("not now: a survey is running")
         with cs.lock:
             state = cs.camera.state()
+            sentry = cs.camera.sentry()
+            self._learn_hold(cs, sentry)
             reason = self._gate(cs, state)
             if reason:
                 cs.reason = reason
@@ -326,7 +437,6 @@ class Engine:
                     raise Refused(f"not now: {reason}")
                 return None
             cs.reason = ""
-            sentry = cs.camera.sentry()
             scene = str((state.get("assist_signals") or {}).get("scene") or (state.get("ptz") or {}).get("scene") or "DAY").upper()
             preset = self._preset_name(state, sentry)
             frame = cs.camera.snapshot()
@@ -343,6 +453,7 @@ class Engine:
             findings = detector.evaluate(metrics, z, problems=q.problems, scale=self._scale(cs, preset),
                                          fire=q.fire_thresholds)
             self.store.add_sample(cs.id, preset, scene, trigger, metrics.as_dict())
+            self._publish_sample(cs.id, preset, metrics)
             if not findings:
                 self.book.learn(cs.id, preset, scene, hour, metrics)
             night_presets = self._night_presets(cs)
@@ -355,7 +466,11 @@ class Engine:
             elif task is not None and task.mode != "rules":
                 ctx = self._context(cs, preset, scene, metrics, z, findings, night_presets)
                 diag = self.decider.diagnose(ctx, rules, frame)
-            if diag.problem in ("ok", "unknown") or diag.problem not in q.problems:
+            if diag.problem in ("ok", "unknown"):
+                diag = self._activity_aim(cs, preset, scene) or self._compose_aim(cs, preset, frame) or diag   # a picture with no fault may still be aimed off where people are
+                if diag.problem != "aim":
+                    return None
+            elif diag.problem not in q.problems:
                 return None
             if any(d["preset"] == preset and d["scene"] == scene
                    for d in self.store.decisions(statuses=STATUSES_OPEN, camera=cs.id, limit=50)):
@@ -420,6 +535,8 @@ class Engine:
         blocked = set(self.store.blocked_levers(cs.id, preset, scene, problem))
         if preset.casefold() in night_presets or preset == "(free)":
             blocked.add("night_view")  # a night view of a night view, or a view with no patrol point
+        if problem == "glare" and not self._aim_wanted(cs, preset, scene):
+            blocked.add("preset_aim")
         steps = candidates(problem, scene, self.levers, frozenset(blocked))
         shadow = self._shadow(cs)
         usable: list[Action] = []
@@ -435,21 +552,112 @@ class Engine:
 
         return tuple(sorted(usable, key=rank)) if len(usable) > 1 else tuple(usable)
 
+    def on_person(self, ev: FrigateEvent) -> None:
+        """Remember where in the picture people are seen while the camera stands at a preset (for the activity re-aim)."""
+        fr = self.cfg.frigate
+        if (fr is None or ev.label != "person" or ev.box is None or ev.stationary or ev.kind == "end" or ev.score < 0.6
+                or self.mode("presets") == "off"):
+            return
+        size = fr.detect_size.get(ev.camera)
+        if not size:
+            return
+        for cam, fcam in fr.camera_map.items():
+            tr = self.patrol.tracks.get(cam)
+            if fcam != ev.camera or tr is None or self.clock() - tr.at_ts >= 15 or tr.at[0] is None:
+                continue   # not parked at a preset right now, or Frigate has the head
+            key = f"xy_seen:{cam}"
+            seen: list[str] = self.store.get(key, [])
+            if ev.id in seen:
+                continue
+            self.store.put(key, [*seen[-200:], ev.id])
+            cx, cy, _ = box_geometry(ev.box, size)
+            self.store.add_people_xy(cam, tr.at[0], ev.ts, ev.id, cx, cy)
+
+    def _activity_aim(self, cs: _Cam, preset: str, scene: str) -> Diagnosis | None:
+        """Self-tuning presets, second reason: people are seen well off the middle of this view for days. Re-aim a little towards them.
+
+        Needs ``AIM_PEOPLE_MIN`` sightings over ``AIM_PEOPLE_DAYS`` or more, and a median that is off centre by more than
+        ``AIM_OFF``. The move is the same capped re-aim as for glare (3% of the range), which the sharpness check
+        guard when it is applied. At most one proposal per preset a week.
+        """
+        if preset == "(free)" or self.mode("presets") == "off" or "preset_aim" not in self.levers:
+            return None
+        if self.clock() - float(self.store.get(f"aim_activity_at:{cs.id}:{preset}", 0)) < 7 * 86400:
+            return None
+        pts = self.store.people_xy(cs.id, preset, self.clock() - 14 * 86400)
+        if len(pts) < AIM_PEOPLE_MIN or pts[-1][0] - pts[0][0] < AIM_PEOPLE_DAYS * 86400:
+            return None
+        xs, ys = sorted(p[1] for p in pts), sorted(p[2] for p in pts)
+        mx, my = xs[len(xs) // 2], ys[len(ys) // 2]
+        if abs(mx - 0.5) < AIM_OFF and abs(my - 0.5) < AIM_OFF:
+            return None
+        cap = self.levers["preset_aim"].hi
+        pan, tilt = (max(-cap, min(cap, (mx - 0.5) * 2 * cap)), max(-cap, min(cap, (0.5 - my) * 2 * cap)))
+        self.store.put(f"aim_activity_at:{cs.id}:{preset}", self.clock())
+        return Diagnosis("aim", 0.8, "activity", f"{len(pts)} people seen, typically {mx:.0%} across and {my:.0%} down the picture",
+                         (Action("preset_aim", 0.0, pan, tilt),))
+
+    def _compose_aim(self, cs: _Cam, preset: str, frame: bytes) -> Diagnosis | None:
+        """Self-tuning presets, third reason: a model (task ``presets.compose``) says the view is framed badly. One probe a week per preset.
+
+        A re-aim by up to the same 3% of the range, always a card to approve, checked for sharpness like the others.
+        """
+        if preset == "(free)" or self.mode("presets") == "off" or "preset_aim" not in self.levers or not self.decider.available(compose_mod.TASK):
+            return None
+        key = f"aim_compose_at:{cs.id}:{preset}"
+        if self.clock() - float(self.store.get(key, 0)) < 7 * 86400:
+            return None
+        self.store.put(key, self.clock())
+        framing = compose_mod.probe(self.decider, frame, f"Camera view named {preset}.")
+        nudge = compose_mod.NUDGES.get(framing or "ok", (0, 0))
+        if nudge == (0, 0):
+            return None
+        cap = self.levers["preset_aim"].hi
+        return Diagnosis("aim", 0.7, "compose", f"a model finds the view framed badly ({framing})",
+                         (Action("preset_aim", 0.0, nudge[0] * cap, nudge[1] * cap),))
+
+    def _aim_warning(self, cs: _Cam, preset: str) -> str:
+        """The note on a re-aim card. When Osprey knows Frigate zones for this preset it names them."""
+        zones = self.survey.zone_names(cs.id, preset)
+        if not zones:
+            return AIM_WARNING
+        return (f"Frigate has {len(zones)} zone(s) drawn for this view ({', '.join(zones[:4])}"
+                f"{', ...' if len(zones) > 4 else ''}). They will sit off after the re-aim until Survey draws new ones: "
+                f"once you approve, Osprey proposes new zones for this preset for you to accept. " + AIM_WARNING)
+
+    def _aim_wanted(self, cs: _Cam, preset: str, scene: str) -> bool:
+        """Self-tuning presets: only a glare that has been there for days, in a view that is a real preset, earns a re-aim."""
+        if preset == "(free)" or self.mode("presets") == "off":
+            return False
+        rows = self.store.samples_since(cs.id, preset, scene, self.clock() - 14 * 86400)
+        if len(rows) < AIM_MIN_SAMPLES or rows[-1][0] - rows[0][0] < 3 * 86400:
+            return False
+        return sum(1 for _, m in rows if float(m.get("glare", 0.0)) >= AIM_GLARE) / len(rows) >= AIM_SHARE
+
     def _context(self, cs: _Cam, preset: str, scene: str, metrics: Metrics, z: dict[str, float],
                  findings: list[Finding], night_presets: set[str]) -> DiagnoseContext:
         cands = {p: self._ladder(cs, preset, scene, p, night_presets) for p in self.cfg.quality.problems}
-        similar: list[str] = []
+        near = self.store.exemplars_near(cs.id, preset, metrics.as_dict(), 2)
+        similar: list[str] = [f"{ex['verdict']} ({ex['reason'] or 'ok'}): {ex['problem']} at {ex['preset']}, {ex['change']}" for ex in near]
+        shots: list[tuple[str, bytes]] = []
+        if self.decider.available("quality.diagnose"):   # a model that may not see pictures never gets example pictures
+            for ex in near:
+                jpeg = self.store.frame(ex["frame"]) if ex.get("frame") else None
+                if jpeg:
+                    shots.append((f"a {ex['problem']} case at {ex['preset']} that the owner {'accepted' if ex['verdict'] == 'approve' else 'rejected'}", jpeg))
         for p in self.cfg.quality.problems:
             for fb in self.store.feedback_for(cs.id, preset, p, 2):
                 similar.append(f"{fb['verdict']} ({fb['reason'] or 'ok'}): {p}, {fb['change']}")
         recent = tuple(f"{d['problem']}: {d.get('change', '')} -> {d['status']}"
                        for d in self.store.decisions(camera=cs.id, limit=3) if d["preset"] == preset)
         return DiagnoseContext(cs.id, preset, scene, time.strftime("%H:%M", time.localtime(self.clock())), metrics, z,
-                               tuple(findings), cands, ranges(self.levers), recent, tuple(similar[:3]))
+                               tuple(findings), cands, ranges(self.levers), recent, tuple(similar[:4]), tuple(shots))
 
     # ------------------------------------------------------------- propose
     def _propose(self, cs: _Cam, state: dict[str, Any], diag: Diagnosis, preset: str, scene: str, trigger: str,
                  metrics: Metrics, frame: bytes, mode: str) -> int | None:
+        if diag.actions and diag.actions[0].lever == "preset_aim":
+            mode = self.mode("presets")  # a re-aim answers to its own autonomy level
         if not diag.actions or diag.ask_human and mode != "observe":
             return self._record(cs, diag, preset, scene, trigger, metrics, frame, None, "observed",
                                 reason="no safe action was found" if not diag.actions else "the model asked for a person")
@@ -459,9 +667,11 @@ class Engine:
         if mode == "observe":
             return self._record(cs, diag, preset, scene, trigger, metrics, frame, None, "observed")
         frozen = any(self.store.lever(cs.id, preset, scene, diag.problem, a.lever)["frozen"] for a in diag.actions)
+        frozen_preset = self._preset_frozen(cs, preset)
+        frozen = frozen_preset or frozen
         direct = mode == "auto" and (not structural or self.cfg.guardrails.structural_in_auto)
         direct = direct or (mode == "act" and not structural)
-        if frozen:
+        if frozen or diag.problem == "aim":   # a re-aim for activity is always a card to approve, whatever the level
             direct = False
         try:
             if direct:
@@ -472,10 +682,27 @@ class Engine:
                     self.store.update_decision(row, status="failed", resolved_at=self.clock(), body={"reason": str(exc)})
                     raise
                 return row
-            return self._trial(cs, state, diag, preset, scene, trigger, metrics, frame, structural)
+            row = self._trial(cs, state, diag, preset, scene, trigger, metrics, frame, structural)
+            if frozen_preset:
+                self.store.update_decision(row, body={"warning": FROZEN_WARNING})
+            return row
         except (Refused, OspreyError) as exc:
             log.info("assist: %s", exc)
             return None
+
+    def _preset_frozen(self, cs: _Cam, preset: str) -> bool:
+        """Oscillation guard: too many writes to one preset in an hour freeze its automatic writes until the scene changes."""
+        since = self.store.get(f"freeze:{cs.id}:{preset}")
+        return since is not None and float(since) >= cs.scene_since
+
+    def _count_write(self, cs: _Cam, preset: str) -> None:
+        key = f"writes:{cs.id}:{preset}"
+        now = self.clock()
+        times = [t for t in self.store.get(key, []) if now - t < 3600] + [now]
+        self.store.put(key, times)
+        if len(times) > PRESET_WRITES_PER_HOUR:
+            self.store.put(f"freeze:{cs.id}:{preset}", now)
+            log.warning("assist: %s has been written %d times in an hour; frozen to suggest until the scene changes", preset, len(times))
 
     def _expiry(self) -> float:
         return self.clock() + self.cfg.guardrails.pending_expire_hours * 3600
@@ -486,15 +713,17 @@ class Engine:
         before_name = self.store.save_frame(self._fit(frame)) if frame else None
         after_name = self.store.save_frame(self._fit(after[0])) if after else None
         plan = plan or self._plan(cs, diag, preset, scene)
+        aim = any(s.get("lever") == "preset_aim" for s in plan["steps"])
         body: dict[str, Any] = {
             "summary": self._summary(diag, preset, scene), "change": plan["change"], "expect": plan["expect"],
-            "warning": FRIGATE_WARNING if structural else None, "plan": plan, "reason": reason,
+            "warning": (self._aim_warning(cs, preset) if aim else FRIGATE_WARNING) if structural else None, "plan": plan, "reason": reason,
             "metrics": metrics.as_dict(), "glare_map": list(metrics.glare_map) or None,
             "model_json": {"problem": diag.problem, "confidence": diag.confidence, "source": diag.source,
                            "evidence": diag.evidence, "disagree": diag.disagree},
             "outcome": None, "after_metrics": after[1].as_dict() if after else None,
         }
-        row = {"camera": cs.id, "preset": preset, "scene": scene, "trigger": trigger, "problem": diag.problem,
+        row = {"camera": cs.id, "capability": "presets" if aim else "quality", "preset": preset, "scene": scene,
+               "trigger": trigger, "problem": diag.problem,
                "confidence": diag.confidence, "source": diag.source, "status": status, "structural": structural,
                "expires_at": self._expiry() if status == "pending" else None, "before_frame": before_name,
                "after_frame": after_name}
@@ -518,10 +747,19 @@ class Engine:
                 words.append(f"{lever.key} {old:g} to {new:g}")
             elif act.lever == "zoom_nudge":
                 steps.append({"lever": "zoom_nudge", "size": lever.default})
-                words.append("a small zoom nudge to refocus")
+                words.append("a small zoom nudge (measured not to restore focus on a G5)")
+            elif act.lever == "touch_focus":
+                x, y = (lever.clamp(0.5 if v is None else v) for v in (act.x, act.y))
+                steps.append({"lever": "touch_focus", "x": x, "y": y, "point": preset})
+                words.append(f"aim the autofocus at the point {x:.0%} across, {y:.0%} down; it is kept only if the picture is at least as sharp")
             elif act.lever == "night_view":
                 steps.append({"lever": "night_view", "name": f"{preset}Night", "point": preset})
                 words.append(f"a new night view, {preset}Night")
+            elif act.lever == "preset_aim":
+                steps.append({"lever": "preset_aim", "point": preset})
+                words.append("a small re-aim of the preset (3% of the range at most) " + (
+                    "towards where people are seen; " if diag.problem == "aim" else "to take the lasting glare out of frame; ")
+                    + "sharpness is checked before it is saved")
             else:
                 steps.append({"lever": act.lever, "change": act.change})
                 words.append(act.lever)
@@ -559,14 +797,28 @@ class Engine:
         self.store.spend(cs.id, "trial")
         after: tuple[bytes, Metrics] | None = None
         try:
-            if steps[0]["lever"] == "night_view":
-                found = self._search_night_view(cs, preset, metrics)
+            if steps[0]["lever"] in ("night_view", "preset_aim"):
+                aim = steps[0]["lever"] == "preset_aim"
+                if diag.problem == "aim":   # the offset comes from where people are, not from a search for less glare
+                    act = diag.actions[0]
+                    plan = {**plan, "steps": [{**steps[0], "pan": act.x, "tilt": act.y, "sharp_before": metrics.sharp}],
+                            "change": f"Re-aim {preset} towards where people are: pan {(act.x or 0) * 100:+.1f}%, tilt {(act.y or 0) * 100:+.1f}%"}
+                    row = self._record(cs, diag, preset, scene, trigger, metrics, frame, None, "pending", structural=structural, plan=plan)
+                    self._notify(self.store.decision(row), "suggested")
+                    return row
+                found = self._search_night_view(cs, preset, metrics, aim=aim)
                 if found is None:
-                    return self._record(cs, diag, preset, scene, trigger, metrics, frame, None, "observed",
-                                        structural=True, reason="no nearby view cut the glare enough")
+                    return self._record(cs, diag, preset, scene, trigger, metrics, frame, None, "observed", structural=True,
+                                        reason="no nearby aim cut the glare without softening the picture" if aim
+                                        else "no nearby view cut the glare enough")
                 offset, after = found
-                plan = {**plan, "steps": [{**steps[0], "pan": offset[0], "tilt": offset[1]}],
-                        "change": f"New night view {preset}Night: pan {offset[0] * 100:+.1f}%, tilt {offset[1] * 100:+.1f}%"}
+                if aim:
+                    plan = {**plan, "steps": [{**steps[0], "pan": offset[0], "tilt": offset[1], "sharp_before": metrics.sharp,
+                                               "sharp_after": after[1].sharp}],
+                            "change": f"Re-aim {preset}: pan {offset[0] * 100:+.1f}%, tilt {offset[1] * 100:+.1f}%"}
+                else:
+                    plan = {**plan, "steps": [{**steps[0], "pan": offset[0], "tilt": offset[1]}],
+                            "change": f"New night view {preset}Night: pan {offset[0] * 100:+.1f}%, tilt {offset[1] * 100:+.1f}%"}
             else:
                 after = self._try_steps(cs, steps)
         finally:
@@ -591,13 +843,62 @@ class Engine:
         try:
             if any(s["lever"] == "zoom_nudge" for s in steps):
                 self._nudge(cs, float(next(s["size"] for s in steps if s["lever"] == "zoom_nudge")))
+            touch = next((s for s in steps if s["lever"] == "touch_focus"), None)
+            if touch is not None:
+                self._touch(cs, touch)
             self.sleep(self.cfg.quality.isp_settle_sec)
             frame = cs.camera.snapshot()
             return frame, metrics_mod.compute(frame)
         finally:
+            if any(s["lever"] == "touch_focus" for s in steps):
+                self._refocus_from_preset(cs, steps)
             if isp:
                 defaults = {k: self.levers[k].default for k in isp if k in self.levers}
                 self._write_isp(cs, {k: prior.get(k, defaults.get(k, v)) for k, v in isp.items()})
+
+    def _touch(self, cs: _Cam, step: dict[str, Any]) -> None:
+        """Aim the camera's autofocus at a point: ``touchFocusX/Y`` are 0..10000. It moves no preset."""
+        if not self._budget(cs, "move"):
+            raise Refused("move budget used up for this hour")
+        self.store.spend(cs.id, "move")
+        if cs.camera.isp({"touchFocusX": round(step["x"] * 10000), "touchFocusY": round(step["y"] * 10000)}) is False:
+            raise Refused("the camera refused the touch focus")
+        self.sleep(AF_SETTLE_SEC)
+
+    def _refocus_from_preset(self, cs: _Cam, steps: list[dict[str, Any]]) -> None:
+        """Go back to the preset so a trial leaves its position behind (a recall does not restore focus; autofocus settles on its own)."""
+        token = self._token_for(cs, str(next(s["point"] for s in steps if s["lever"] == "touch_focus")))
+        if token is not None:
+            with contextlib.suppress(OspreyError):
+                cs.camera.goto(token)
+
+    def _apply_touch(self, cs: _Cam, row: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+        """Touch-focus a point, and save the preset only when the picture is at least as sharp as before.
+
+        The sharpness check is the real test: a preset recall does not apply stored focus, and the raw focus value
+        does not reliably match the lens. Otherwise the camera goes back to the preset and nothing is saved.
+        """
+        token = self._token_for(cs, row["preset"])
+        if token is None:
+            raise Refused(f"{row['preset']} is no longer a saved preset")
+        self._go(cs, token, (0.0, 0.0))
+        self.sleep(AF_SETTLE_SEC)
+        sharp_before = metrics_mod.compute(cs.camera.snapshot()).sharp
+        self._touch(cs, step)
+        sharp_after = metrics_mod.compute(cs.camera.snapshot()).sharp
+        saved = False
+        if sharp_after >= sharp_before and self._budget(cs, "preset"):
+            self.store.spend(cs.id, "preset")
+            cs.camera.update_preset(token)
+            saved = True
+        if not saved:
+            cs.camera.goto(token)
+        applied = {"touch_focus": {"token": token, "sharp_before": sharp_before, "sharp_after": sharp_after, "saved": saved}}
+        if not saved:
+            self.store.update_decision(row["id"], status="failed", resolved_at=self.clock(), body={
+                "reason": "the picture was not sharper, so nothing was saved"})
+            raise Refused("touch focus did not make the picture sharper, so the preset was left alone")
+        return applied
 
     def _nudge(self, cs: _Cam, size: float) -> None:
         if not self._budget(cs, "move"):
@@ -609,8 +910,12 @@ class Engine:
         self.sleep(self.cfg.quality.settle_sec)
 
     # --------------------------------------------------- night view search
-    def _search_night_view(self, cs: _Cam, preset: str, before: Metrics) -> tuple[tuple[float, float], tuple[bytes, Metrics]] | None:
+    def _search_night_view(self, cs: _Cam, preset: str, before: Metrics, *, aim: bool = False,
+                           ) -> tuple[tuple[float, float], tuple[bytes, Metrics]] | None:
         """Probe small offsets around a preset and keep the smallest that cuts glare by half.
+
+        For a re-aim (``aim``) the offset is at most 3%, the camera gets time to refocus before it is measured, and the
+        picture must stay at least 90% as sharp as it was at the preset.
 
         shortcut: the 85% overlap rule is enforced by capping the offset, not by measuring the
         shift between frames; revisit with phase correlation if a model ever needs it.
@@ -622,7 +927,7 @@ class Engine:
             raise Refused(f"{preset} is not a saved preset")
         self.store.spend(cs.id, "probe")
         g = self.cfg.guardrails
-        steps = [0.01, 0.02, 0.03, 0.04]
+        steps = [0.015, 0.03] if aim else [0.01, 0.02, 0.03, 0.04]
         offsets: list[tuple[float, float]] = []
         for size in steps:
             if size <= g.max_offset_frac + 1e-9:
@@ -637,9 +942,11 @@ class Engine:
                     raise Refused(reason)  # Frigate or a person arrived: leave the camera where they put it
                 cs.camera.hold(HOLD_SEC, "assist-night-probe")
                 self._go(cs, token, offset)
+                if aim:
+                    self.sleep(AF_SETTLE_SEC)
                 frame = cs.camera.snapshot()
                 m = metrics_mod.compute(frame)
-                if m.glare <= before.glare * 0.5 and m.sharp >= before.sharp * 0.7:
+                if m.glare <= before.glare * 0.5 and m.sharp >= before.sharp * (AIM_SHARP_KEEP if aim else 0.7):
                     self._go(cs, token, (0.0, 0.0))
                     return offset, (frame, m)
             self._go(cs, token, (0.0, 0.0))
@@ -678,6 +985,10 @@ class Engine:
             self._hold(cs, "assist-apply")
             if steps and steps[0]["lever"] == "night_view":
                 applied = self._apply_night_view(cs, row, steps[0])
+            elif steps and steps[0]["lever"] == "preset_aim":
+                applied = self._apply_aim(cs, row, steps[0])
+            elif steps and steps[0]["lever"] == "touch_focus":
+                applied = self._apply_touch(cs, row, steps[0])
             else:
                 applied = self._apply_isp(cs, steps, prior)
             self.sleep(self.cfg.quality.isp_settle_sec)
@@ -685,6 +996,8 @@ class Engine:
             m = metrics_mod.compute(frame)
         finally:
             self._safe_release(cs)
+        if applied.get("isp"):
+            self._count_write(cs, row["preset"])
         after = self.store.save_frame(self._fit(frame))
         due = [self.clock() + s for s in self.cfg.quality.verify_after_sec]
         self.store.update_decision(decision_id, status="applied", after_frame=after, expires_at=None,
@@ -729,6 +1042,43 @@ class Engine:
         cs.camera.set_night_view(str(step["point"]), name)
         cs.camera.goto(token)
         return {"night_view": name, "point": step["point"], "token": saved.get("token")}
+
+    def _apply_aim(self, cs: _Cam, row: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+        """Move to the new aim, store it in the preset, and check the picture is still sharp. Otherwise put the preset back.
+
+        Preset focus is not applied on recall, so the sharpness measured at the old aim and at the new one decides.
+        """
+        if not self._budget(cs, "preset"):
+            raise Refused("preset change budget used up for today")
+        token = self._token_for(cs, row["preset"])
+        if token is None:
+            raise Refused(f"{row['preset']} is no longer a saved preset")
+        old = next((p.get("position") for p in cs.camera.presets() if int(p["token"]) == token), None)
+        if not old:
+            raise Refused("cannot read the preset's position, so it cannot be put back")
+        self._go(cs, token, (0.0, 0.0))
+        self.sleep(AF_SETTLE_SEC)
+        sharp_before = metrics_mod.compute(cs.camera.snapshot()).sharp
+        self._go(cs, token, (float(step["pan"]), float(step["tilt"])))
+        self.sleep(AF_SETTLE_SEC)
+        self.store.spend(cs.id, "preset")
+        cs.camera.update_preset(token)
+        cs.camera.goto(token)
+        self.sleep(self.cfg.quality.settle_sec + AF_SETTLE_SEC)
+        sharp_after = metrics_mod.compute(cs.camera.snapshot()).sharp
+        applied = {"aim": {"token": token, "old": old, "sharp_before": sharp_before, "sharp_after": sharp_after}}
+        if sharp_after < sharp_before * AIM_SHARP_KEEP:
+            self._restore_aim(cs, applied["aim"])
+            self.store.update_decision(row["id"], status="failed", resolved_at=self.clock(), body={
+                "reason": f"the picture got softer ({sharp_before:.0f} to {sharp_after:.0f}), so the preset was put back"})
+            raise Refused("the picture got softer after the re-aim, so the preset was put back")
+        return applied
+
+    def _restore_aim(self, cs: _Cam, aim: dict[str, Any]) -> None:
+        old = aim["old"]
+        cs.camera.move_absolute(pan=old.get("pan"), tilt=old.get("tilt"), zoom=old.get("zoom"))
+        self.sleep(self.cfg.quality.settle_sec + 1 + AF_SETTLE_SEC)
+        cs.camera.update_preset(int(aim["token"]))
 
     # -------------------------------------------------------------- verify
     @staticmethod
@@ -835,6 +1185,11 @@ class Engine:
                 for k in applied["isp"]:
                     profile.pop(k, None)
                 self.store.set_profile(cs.id, row["preset"], row["scene"], profile)
+            if applied.get("aim"):
+                try:
+                    self._restore_aim(cs, applied["aim"])
+                except OspreyError as exc:
+                    raise Refused(f"cannot put the preset back: {exc.code}") from None
             if applied.get("night_view"):
                 try:
                     cs.camera.set_night_view(str(applied["point"]), None)
@@ -855,8 +1210,11 @@ class Engine:
         with cs.lock:
             if not self.enabled:
                 raise Refused("Assist is switched off")
-            self._apply(cs, decision_id, principal)
-            self._learn_feedback(cs, row, "approve", "")
+            if row.get("capability") == "patrol":
+                self.patrol.approve(cs, row)
+            else:
+                self._apply(cs, decision_id, principal)
+                self._learn_feedback(cs, row, "approve", "")
         return self.store.decision(decision_id) or row
 
     def reject(self, decision_id: int, principal: str, reason: str = "", note: str = "") -> dict[str, Any]:
@@ -864,7 +1222,10 @@ class Engine:
         cs = self.cams[row["camera"]]
         self.store.update_decision(decision_id, status="rejected", resolved_at=self.clock(), body={"reason": reason or "rejected"})
         self.store.add_feedback(decision_id, principal, "reject", reason, note)
-        self._learn_feedback(cs, row, "reject", reason)
+        if row.get("capability") == "patrol":
+            self.patrol.reject(cs, row)
+        else:
+            self._learn_feedback(cs, row, "reject", reason)
         out = self.store.decision(decision_id) or row
         self._notify(out, "rejected")
         return out
@@ -895,6 +1256,7 @@ class Engine:
         return row
 
     def _learn_feedback(self, cs: _Cam, row: dict[str, Any], verdict: str, reason: str) -> None:
+        self.store.add_exemplar(row["id"], row, verdict, reason, self.cfg.storage.max_exemplars)
         key = f"scale:{cs.id}:{row['preset']}:{row['problem']}"
         scale = float(self.store.get(key, 1.0))
         if verdict == "approve":
@@ -928,18 +1290,28 @@ class Engine:
         return {
             "enabled": self.enabled, "version": self.version, "paused": not self.enabled, "cameras": cams,
             "capabilities": {c: {"mode": self.mode(c)} for c in self.cfg.modes},
-            "implemented": ["quality", "survey"], "survey": self.survey.status(first) if first else {}, "pending": self.store.count_decisions("pending"),
+            "implemented": list(IMPLEMENTED), "survey": self.survey.status(first) if first else {}, "pending": self.store.count_decisions("pending"),
             "budgets": self.budgets(first) if first else {},
-            "models": {"calls_today": self.store.calls_today(), "left": self._model_left()},
+            "models": self._models_status(),
             "structural_in_auto": self.cfg.guardrails.structural_in_auto,
             "ha": {"mqtt": bool(self.cfg.notify.mqtt)},
+            "frigate": self.frigate.status() if self.frigate else None,
+            "patrol": self.patrol.status(first) if first else {},
+            "followup": self.followup.status(first) if first else {},
             "reasons": {c.id: c.reason for c in self.cams.values() if c.reason},
+            "per_camera": {c: self.survey.status(c) for c in cams} if len(cams) > 1 else {},
         }
 
-    def _model_left(self) -> int | None:
-        if not self.decider.providers:
-            return None
-        return int(min(p.budget.left for p in self.decider.providers.values()))
+    def _publish_sample(self, camera: str, preset: str, metrics: Metrics) -> None:
+        if self.notifier is not None:
+            try:
+                self.notifier.publish_sample(camera, preset, metrics.as_dict())
+            except Exception:  # noqa: BLE001 - notification is best effort
+                log.exception("assist: metric publish failed")
+
+    def _models_status(self) -> dict[str, Any]:
+        m = self.model_budget()
+        return {"calls_today": m["used"], "left": m["left"] if self.decider.providers else None}
 
     def _notify(self, row: dict[str, Any] | None, event: str) -> None:
         if self.notifier is None or row is None:

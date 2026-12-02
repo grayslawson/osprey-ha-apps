@@ -17,25 +17,54 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
+from . import backup
 from .engine import Engine, Refused
+from .privacy_offer import PrivacyRefused
 from .survey_run import Refused as SurveyRefused
 from .types import MODES
 
 log = logging.getLogger("osprey.assist.http")
 MAX_BODY: Final = 4096
+def newest_frigate_suggestion(db: Any, camera: str) -> dict[str, Any]:
+    """The newest Frigate zone sets of either map (day or night), for a peer that does not care which survey made them.
+
+    Skips legacy rows from before 0.9.0b6 (a file note, no suggestion); {} when there is none.
+    """
+    best: dict[str, Any] | None = None
+    for kind in ("day", "night"):
+        smap = db.latest_map(camera, kind)
+        for p in (db.proposals(map_id=smap["id"]) if smap else []):
+            if p["type"] == "frigate" and "suggestion" in p and (best is None or p["ts"] >= best["ts"]):
+                best = p
+    return {**best["suggestion"], "writer": best.get("writer", "off")} if best else {}
+
+
+_EXEMPLAR = re.compile(r"/exemplars/(\d{1,12})/(pin|unpin)")
+MAX_RESTORE_BODY: Final = 8 * 1024 * 1024
 _DECISION = re.compile(r"/decisions/(\d{1,12})(?:/(approve|reject|snooze|undo))?")
 _FRAME = re.compile(r"/frames/([0-9]{8}f?_[0-9a-f]{8})\.jpg")
 _REASONS: Final = ("not_a_problem", "wrong_fix", "looks_worse", "dont_touch")
 _PROPOSAL = re.compile(r"/survey/proposals/(\d{1,12})(?:/(accept|reject|goto|preview\.jpg))?")
 
 
+# What the link token (Kestrel) may call: where the camera is and the zone sets per preset. Read only.
+LINK_ROUTES = frozenset({"/arrival", "/survey/frigate.json"})
+
+
 class AssistServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], engine: Engine, token_file: str) -> None:
+    def __init__(self, address: tuple[str, int], engine: Engine, token_file: str, link_token_file: str | None = None) -> None:
         super().__init__(address, _Handler)
         self.engine = engine
         self.token_file = token_file
+        self.link_token_file = link_token_file
+
+    def link_token(self) -> str:
+        try:
+            return Path(self.link_token_file).read_text(encoding="utf-8").strip() if self.link_token_file else ""
+        except OSError:
+            return ""
 
     def token(self) -> str:
         try:
@@ -69,12 +98,12 @@ class _Handler(BaseHTTPRequestHandler):
     def _error(self, status: int, code: str, message: str) -> None:
         self._json(status, {"error": {"code": code, "message": message}})
 
-    def _body(self) -> dict[str, Any]:
+    def _body(self, limit: int = MAX_BODY) -> dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > limit:
             self.close_connection = True
             raise Refused("request body is too large")
         raw = self.rfile.read(length) if length else b""
@@ -88,14 +117,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str) -> None:
         supplied = self.headers.get("Authorization", "")
-        token = self.server.token()
-        if not token or not supplied.lower().startswith("bearer ") or not hmac.compare_digest(
-                supplied[7:].strip().encode(), token.encode()):
+        bearer = supplied[7:].strip().encode() if supplied.lower().startswith("bearer ") else None
+        token, link = self.server.token(), self.server.link_token()
+        full = bool(token) and bearer is not None and hmac.compare_digest(bearer, token.encode())
+        link_only = not full and bool(link) and bearer is not None and hmac.compare_digest(bearer, link.encode())
+        if not full and not link_only:
             self.close_connection = True
             self._error(HTTPStatus.UNAUTHORIZED, "bad_token", "a valid token is required")
             return
-        principal = self.headers.get("X-Osprey-Principal", "token")[:32] or "token"
         url = urlsplit(self.path)
+        if link_only and not (method == "GET" and url.path in LINK_ROUTES):
+            self._error(HTTPStatus.FORBIDDEN, "forbidden_scope", "this token may only read the link routes")
+            return
+        principal = "link" if link_only else self.headers.get("X-Osprey-Principal", "token")[:32] or "token"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         engine = self.server.engine
         path = url.path
@@ -104,6 +138,37 @@ class _Handler(BaseHTTPRequestHandler):
                 self._survey(engine, method, path, query, principal)
             elif method == "GET" and path in ("/status", "/settings"):
                 self._json(200, engine.status())
+            elif method == "GET" and path == "/insights":
+                try:
+                    days = float(query.get("days", "7"))
+                except ValueError:
+                    raise Refused("days must be a number") from None
+                camera = query.get("camera") or next(iter(engine.cams))
+                if camera not in engine.cams:
+                    raise Refused("unknown camera")
+                self._json(200, engine.store.insights(camera, min(30.0, max(0.25, days))))
+            elif method == "GET" and path == "/arrival":
+                self._json(200, {"cameras": {c: engine.last_events.get(c, {}) for c in engine.cams}})
+            elif path == "/exemplars" and method == "GET":
+                self._json(200, {"exemplars": engine.store.exemplars(query.get("camera") or next(iter(engine.cams)))})
+            elif (m := _EXEMPLAR.fullmatch(path)) and method == "POST":
+                if not engine.store.pin_exemplar(int(m.group(1)), m.group(2) == "pin", engine.cfg.storage.max_exemplars):
+                    raise Refused("no such example, or the camera already has the most pinned examples it may")
+                self._json(200, {"ok": True})
+            elif method == "GET" and path == "/patrol":
+                self._json(200, engine.patrol.status(self._camera(engine, query)))
+            elif method == "GET" and path == "/privacy":
+                self._json(200, engine.privacy.status(self._camera(engine, query)))
+            elif method == "POST" and path in ("/privacy/sync", "/privacy/accept", "/privacy/reject"):
+                cam = self._camera(engine, query, self._body())
+                try:
+                    out = {"/privacy/sync": lambda: engine.privacy.sync(cam), "/privacy/reject": lambda: engine.privacy.reject(cam),
+                           "/privacy/accept": lambda: engine.privacy.accept(cam, principal)}[path]()
+                except PrivacyRefused as exc:
+                    raise Refused(str(exc)) from None
+                self._json(200, out)
+            elif method == "GET" and path == "/followup":
+                self._json(200, engine.followup.status(self._camera(engine, query)))
             elif method == "GET" and path == "/decisions":
                 self._list(engine, query)
             elif method == "GET" and (m := _FRAME.fullmatch(path)):
@@ -123,6 +188,15 @@ class _Handler(BaseHTTPRequestHandler):
                     raise Refused("unknown camera")
                 found = engine.check(camera, "manual")
                 self._json(200, {"ok": True, "decision": found})
+            elif method == "GET" and path == "/backup":
+                self._json(200, backup.export(engine.store))
+            elif method == "POST" and path == "/restore":
+                data = self._body(MAX_RESTORE_BODY)
+                try:
+                    counts = backup.restore(engine.store, data.get("assist"), dry_run=bool(data.get("dry_run")))
+                except backup.BackupError as exc:
+                    raise Refused(str(exc)) from None
+                self._json(200, {"ok": True, "rows": counts})
             elif method == "DELETE" and path == "/data":
                 engine.purge()
                 self._json(200, {"ok": True})
@@ -167,6 +241,9 @@ class _Handler(BaseHTTPRequestHandler):
                 row = db.proposal(int(m.group(1)))
                 self._json(200, row) if row else self._error(404, "not_found", "no such proposal")
                 return
+            if path == "/survey/frigate.json" and "kind" not in query:
+                self._json(200, newest_frigate_suggestion(db, camera))
+                return
             kind = query.get("kind", "day")
             if kind not in ("day", "night"):
                 raise Refused("kind must be day or night")
@@ -177,12 +254,13 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/survey/map":
                 self._json(200, {**smap, "proposals": db.proposals(map_id=smap["id"])})
             elif path == "/survey/panorama.jpg":
-                self._send(200, db.read_file(smap["run"], "panorama.jpg") or b"", "image/jpeg")
+                self._send(200, db.map_file(smap, "panorama.jpg") or b"", "image/jpeg")
             elif path == "/survey/overlay.png":
-                self._send(200, db.read_file(smap["run"], "overlay.png") or b"", "image/png")
+                self._send(200, db.map_file(smap, "overlay.png") or b"", "image/png")
             elif path == "/survey/frigate.json":
-                found = [p for p in db.proposals(map_id=smap["id"]) if p["type"] == "frigate"]
-                self._json(200, {**found[-1]["suggestion"], "writer": found[-1]["writer"]} if found else {})
+                # Maps from before 0.9.0b6 hold a legacy row (a file, no suggestion/writer): skip it rather than fail with a 500.
+                found = [p for p in db.proposals(map_id=smap["id"]) if p["type"] == "frigate" and "suggestion" in p]
+                self._json(200, {**found[-1]["suggestion"], "writer": found[-1].get("writer", "off")} if found else {})
             elif path == "/survey/preview.jpg":
                 try:
                     pan, tilt, zoom = (float(query.get(k, "0")) for k in ("pan", "tilt", "zoom"))

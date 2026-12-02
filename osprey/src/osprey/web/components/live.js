@@ -1,10 +1,14 @@
+import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
 import { html } from "./html.js";
+import { confirmAction } from "./confirm.js";
 import { Badge, Card, PTZ_LABEL, toneForPtz } from "./common.js";
 import { act, errorText, refreshState } from "../actions.js";
 import { ApiError, cameraPath, del, pageUrl, post, put } from "../api.js";
 import { cam, cameras, snapshot, toast } from "../store.js";
+import { LiveCanvas, canDecode } from "./player.js";
+import { PrivacyCard } from "./privacy.js";
 
 const SNAPSHOT_MS = 5000;
 const HOLD_MS = 200;
@@ -132,6 +136,7 @@ function Stage({ name, ptz, onHelp, announce }) {
   const zoomAt = useRef(0);
   const [calibrated, setCalibrated] = useState(true);
   const [videoFailed, setVideoFailed] = useState(false);
+  const [codecFailed, setCodecFailed] = useState(false);
   const [snapFailed, setSnapFailed] = useState(false);
   const [tick, setTick] = useState(0);
   const preview = snapshot.value && snapshot.value.media ? snapshot.value.media.preview : null;
@@ -296,7 +301,9 @@ function Stage({ name, ptz, onHelp, announce }) {
   }
 
   const position = ptz && ptz.position ? ptz.position : null;
-  const video = !videoFailed && preview ? pageUrl(preview) : null;
+  const tracks = snapshot.value && snapshot.value.camera ? snapshot.value.camera.tracks : [];
+  const decoded = !codecFailed && preview && canDecode(tracks) ? pageUrl(cameraPath(cam.value, "/live")) : null;
+  const video = !decoded && !videoFailed && preview ? pageUrl(preview) : null;
   const snapshotUrl = pageUrl(cameraPath(cam.value, "/snapshot.jpg")) + `?t=${tick}`;
 
   return html`
@@ -305,7 +312,9 @@ function Stage({ name, ptz, onHelp, announce }) {
       onPointerDown=${pointerDown} onPointerMove=${pointerMove}
       onPointerUp=${pointerUp} onPointerCancel=${pointerUp}
       onKeyDown=${keyDown} onKeyUp=${keyUp} onBlur=${() => hold.stop()}>
-      ${video
+      ${decoded
+        ? html`<${LiveCanvas} url=${decoded} name=${name} onFail=${() => setCodecFailed(true)} />`
+        : video
         ? html`<img class="video" src=${video} alt=${`Live video from ${name}`}
             onError=${() => setVideoFailed(true)} />`
         : snapFailed
@@ -318,8 +327,11 @@ function Stage({ name, ptz, onHelp, announce }) {
         <span>${position ? `zoom ${Math.round(position.zoom * 100)}%` : "zoom —"}</span>
         <span>${ptz && ptz.supported ? PTZ_LABEL[ptz.status] || ptz.status : "no PTZ"}</span>
       </div>
-    </div>
-    <p id="stage-help" class="muted">
+    </div>`;
+}
+
+function StageHelp() {
+  return html`<p id="stage-help" class="muted">
       Drag or click the view, or use the arrow keys (W A S D also work). Plus and minus zoom,
       H goes Home, Space stops, 1 to 9 go to presets, and question mark lists all keys.
     </p>`;
@@ -360,7 +372,7 @@ function ZoomControl() {
   }
 
   return html`
-    <div class="row">
+    <div class="row zoom">
       <button type="button" aria-label="Zoom out" onClick=${() => camPost("/ptz/move", { mode: "relative", pan: 0, tilt: 0, zoom: -step.value / 100 }).catch((e) => toast(errorText(e), "bad"))}>−</button>
       <label class="stack">
         <span>Zoom <span class="mono">${value}%</span></span>
@@ -371,25 +383,40 @@ function ZoomControl() {
     </div>`;
 }
 
-function Controls({ onHelp }) {
-  return html`
-    <div class="stack">
-      <label>Step size <span class="mono">${step.value}%</span>
+// The DOM order is the visual order, so Tab follows it. On a phone the pad and zoom come first.
+function Controls({ onHelp, phone }) {
+  const pad = html`<${Pad} key="pad" label="Pan and tilt" />`;
+  const zoom = html`<${ZoomControl} key="zoom" />`;
+  const stepLabel = html`<label key="step">Step size <span class="mono">${step.value}%</span>
         <input type="range" min="1" max="20" step="1" value=${step.value} aria-valuetext=${`${step.value} percent`}
           onInput=${(event) => { step.value = Number(event.currentTarget.value); }} />
-      </label>
-      <${Pad} label="Pan and tilt" />
-      <div class="row">
+      </label>`;
+  const joystickLabel = html`<div key="joystick-label" class="row">
         <span class="muted">Joystick</span>
-      </div>
-      <${Joystick} label="Joystick: press and drag, release to stop" />
-      <${ZoomControl} />
-      <div class="row">
+      </div>`;
+  const joystick = html`<${Joystick} key="joystick" label="Joystick: press and drag, release to stop" />`;
+  const home = html`<div key="home" class="row">
         <button type="button" onClick=${() => act(camPost("/ptz/home"), "Moving to Home.")}>Go to Home</button>
         <button type="button" onClick=${() => act(camPost("/ptz/home/save"), "Home saved to the current view.")}>Save current view as Home</button>
         <button type="button" onClick=${onHelp}>Keyboard help</button>
-      </div>
+      </div>`;
+  return html`
+    <div class="stack controls">
+      ${phone ? [pad, zoom, stepLabel, joystickLabel, joystick, home] : [stepLabel, pad, joystickLabel, joystick, zoom, home]}
     </div>`;
+}
+
+// Matches the phone breakpoint in app.css.
+const PHONE = "(max-width: 600px)";
+function usePhone() {
+  const [phone, setPhone] = useState(() => matchMedia(PHONE).matches);
+  useEffect(() => {
+    const query = matchMedia(PHONE);
+    const update = () => setPhone(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return phone;
 }
 
 function PtzHealth({ ptz }) {
@@ -456,6 +483,7 @@ function PresetsPanel({ presets, ptz }) {
   }
 
   async function update(preset) {
+    if (!(await confirmAction({ title: "Replace saved view?", message: `Replace the saved view "${preset.name}" with where the camera is pointing now? Patrol and Assist use this view.`, confirmLabel: "Replace view" }))) return;
     const result = await act(
       put(cameraPath(cam.value, `/presets/${preset.token}`)),
       `Updated ${preset.name} to the current view.`,
@@ -464,7 +492,7 @@ function PresetsPanel({ presets, ptz }) {
   }
 
   async function remove(preset) {
-    if (!window.confirm(`Delete the preset "${preset.name}"? This cannot be undone.`)) return;
+    if (!(await confirmAction({ title: "Delete preset?", message: `Delete the preset "${preset.name}"? This cannot be undone.`, confirmLabel: "Delete preset", danger: true }))) return;
     const result = await act(
       del(cameraPath(cam.value, `/presets/${preset.token}`)),
       `Deleted ${preset.name}.`,
@@ -475,7 +503,7 @@ function PresetsPanel({ presets, ptz }) {
   if (!ptz || !ptz.supported) return null;
 
   return html`
-    <${Card} id="live-presets" title="Presets">
+    <${Card} id="live-presets" class="live-presets" title="Presets">
       <div class="stack">
         <form class="row" onSubmit=${save} noValidate>
           <input name="preset-name" maxLength="64" value=${name} required
@@ -524,6 +552,7 @@ export function LivePage() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [note, setNote] = useState("");
   const dialog = useRef(null);
+  const phone = usePhone();
   const current = cameras.value.find((c) => c.id === cam.value);
   const name = state && state.camera ? state.camera.name || cam.value : current ? current.name : cam.value;
 
@@ -541,20 +570,29 @@ export function LivePage() {
   const ptz = state.ptz;
   const camera = state.camera;
   const waiting = !camera || !camera.adopted;
+  const supported = !!(ptz && ptz.supported);
+  const openHelp = () => setHelpOpen(true);
+  // The phone and wide layouts put these in different DOM orders, so Tab follows what is on screen in each.
+  const waitNote = waiting ? html`<div class="alert tone-warn" role="status">
+          Waiting for the camera to connect and be adopted. Live video starts after that.</div>` : null;
+  const stage = html`<${Stage} name=${name} ptz=${ptz} onHelp=${openHelp} announce=${setNote} />`;
+  const help = html`<${StageHelp} />`;
+  const srNote = html`<p class="sr-only" aria-live="polite">${note}</p>`;
+  const presets = html`<${PresetsPanel} presets=${state.presets} ptz=${ptz} />`;
+  const streams = html`<${Streams} streams=${state.streams} />`;
+  const health = html`<${PtzHealth} ptz=${ptz} />`;
+  const privacy = supported ? html`<${PrivacyCard} />` : null;
+  const controls = supported ? html`<${Card} id="controls-title" class="live-controls" title="Controls"><${Controls} onHelp=${openHelp} phone=${phone} /></${Card}>` : null;
   return html`
-    <div class="live">
-      <div class="stack">
-        ${waiting ? html`<div class="alert tone-warn" role="status">
-          Waiting for the camera to connect and be adopted. Live video starts after that.</div>` : null}
-        <${Stage} name=${name} ptz=${ptz} onHelp=${() => setHelpOpen(true)} announce=${setNote} />
-        <p class="sr-only" aria-live="polite">${note}</p>
-        <${PresetsPanel} presets=${state.presets} ptz=${ptz} />
-        <${Streams} streams=${state.streams} />
+    <${Fragment}>
+      <div class="live">
+        ${phone
+          ? html`<${Fragment}>${waitNote}${stage}${controls}${presets}${help}${srNote}${streams}${health}${privacy}</${Fragment}>`
+          : html`<${Fragment}>
+            <div class="stack">${waitNote}${stage}${help}${srNote}${presets}${streams}</div>
+            <aside class="stack" aria-label="Controls">${health}${privacy}${controls}</aside>
+          </${Fragment}>`}
       </div>
-      <aside class="stack" aria-label="Controls">
-        <${PtzHealth} ptz=${ptz} />
-        ${ptz && ptz.supported ? html`<${Card} id="controls-title" title="Controls"><${Controls} onHelp=${() => setHelpOpen(true)} /></${Card}>` : null}
-      </aside>
       <dialog ref=${dialog} aria-labelledby="help-title" onClose=${() => setHelpOpen(false)}>
         <h2 id="help-title">Keyboard shortcuts</h2>
         <dl class="help-list">
@@ -569,5 +607,5 @@ export function LivePage() {
         </dl>
         <form method="dialog"><button type="submit" class="primary">Close</button></form>
       </dialog>
-    </div>`;
+    </${Fragment}>`;
 }

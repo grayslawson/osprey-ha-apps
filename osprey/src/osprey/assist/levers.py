@@ -2,8 +2,9 @@
 
 ISP values have no read-back on the camera, so every number here is a limit on what
 Assist will *write*, not a statement of what the camera reports. The defaults are
-cautious. ``gain`` and ``shutter`` are off until a config gives them explicit limits,
-because their units differ between models.
+cautious. ``gain`` and ``shutter`` carry narrow default limits (the camera accepts far wider
+ranges); override them under ``capabilities.quality.limits``. ``icrSensitivity`` and ``touch_focus``
+are off until named in ``levers``. ``touch_focus`` is saved only if the picture gets no softer (engine).
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ class Lever:
         return min(self.hi, max(self.lo, value))
 
 
-# lo/hi/step are write limits. touch_focus is opt-in until its units are confirmed on hardware.
+# lo/hi/step are write limits. touch_focus is opt-in (OPTIONAL_LEVERS).
 DEFAULT_LEVERS: Final[dict[str, Lever]] = {
     "aeTargetPercent": Lever("aeTargetPercent", "isp", "aeTargetPercent", 20, 80, 5, 50),
     "brightness": Lever("brightness", "isp", "brightness", 20, 80, 5, 50),
@@ -38,31 +39,41 @@ DEFAULT_LEVERS: Final[dict[str, Lever]] = {
     "hdr": Lever("hdr", "isp", "hdr", 0, 3, 1, 1),
     "zoom_nudge": Lever("zoom_nudge", "move", "zoom_nudge", 0.005, 0.02, 0.005, 0.01),
     "night_view": Lever("night_view", "structural", "night_view", 0.0, 0.04, 0.01, 0.0),
-    "icrSensitivity": Lever("icrSensitivity", "structural", "icrSensitivity", 0, 100, 10, 50),
+    # Self-tuning presets: re-aim a preset by at most this fraction of the pan/tilt span, to move a lasting glare out of frame.
+    "preset_aim": Lever("preset_aim", "structural", "preset_aim", 0.0, 0.03, 0.01, 0.0),
+    # touch_focus: lo..hi is the central part of the frame it may aim the autofocus at; the camera finds the focus itself.
+    "touch_focus": Lever("touch_focus", "move", "touch_focus", 0.2, 0.8, 0.1, 0.5),
+    "icrSensitivity": Lever("icrSensitivity", "isp", "icrSensitivity", 30, 70, 10, 50),
+    # Conservative write limits; the camera takes gain 0-100 and shutter 30-10000. Defaults are assumed values.
+    "gain": Lever("gain", "isp", "gain", 0, 30, 5, 0),
+    "shutter": Lever("shutter", "isp", "shutter", 60, 480, 60, 120),
 }
-OPTIONAL_LEVERS: Final = ("touch_focus", "gain", "shutter")
+OPTIONAL_LEVERS: Final = ("touch_focus", "icrSensitivity")
 # Written lever names that are never allowed, whoever asks.
 assert not DENY_LEVERS & set(DEFAULT_LEVERS)
 
 # Ladders: what to try first for each problem. A sign gives the direction; the step comes from the lever.
 _LADDERS: Final[dict[str, dict[str, tuple[tuple[str, int], ...]]]] = {
-    "glare": {"NIGHT": (("night_view", 1), ("aeTargetPercent", -1), ("hdr", 1)),
-              "DAY": (("aeTargetPercent", -1), ("hdr", 1))},
-    "blur": {"NIGHT": (("zoom_nudge", 1), ("touch_focus", 1), ("sharpness", 1), ("denoise", -1)),
-             "DAY": (("zoom_nudge", 1), ("touch_focus", 1), ("sharpness", 1))},
-    "under": {"NIGHT": (("aeTargetPercent", 1), ("brightness", 1)), "DAY": (("aeTargetPercent", 1), ("brightness", 1))},
-    "over": {"NIGHT": (("aeTargetPercent", -1), ("contrast", -1)), "DAY": (("aeTargetPercent", -1), ("contrast", -1))},
-    "noise": {"NIGHT": (("denoise", 1), ("aeTargetPercent", -1)), "DAY": (("denoise", 1),)},
+    "glare": {"NIGHT": (("night_view", 1), ("aeTargetPercent", -1), ("hdr", 1), ("preset_aim", 1)),
+              "DAY": (("aeTargetPercent", -1), ("hdr", 1), ("preset_aim", 1))},
+    "blur": {"NIGHT": (("zoom_nudge", 1), ("touch_focus", 1), ("sharpness", 1), ("denoise", -1), ("shutter", 1)),
+             "DAY": (("zoom_nudge", 1), ("touch_focus", 1), ("sharpness", 1), ("shutter", 1))},
+    # Gain, shutter and the IR-cut threshold come last: the cheap, reversible levers get their turn first.
+    "under": {"NIGHT": (("aeTargetPercent", 1), ("brightness", 1), ("gain", 1), ("shutter", -1)),
+              "DAY": (("aeTargetPercent", 1), ("brightness", 1), ("icrSensitivity", 1))},
+    "over": {"NIGHT": (("aeTargetPercent", -1), ("contrast", -1), ("shutter", 1)),
+             "DAY": (("aeTargetPercent", -1), ("contrast", -1), ("shutter", 1))},
+    "noise": {"NIGHT": (("denoise", 1), ("aeTargetPercent", -1), ("gain", -1)), "DAY": (("denoise", 1), ("gain", -1))},
 }
 # The metric each problem is judged on, and whether a lower value is better.
 TARGET: Final[dict[str, tuple[str, bool]]] = {
     "glare": ("glare", True), "blur": ("sharp", False), "under": ("luma", False),
-    "over": ("luma", True), "noise": ("noise", True),
+    "over": ("luma", True), "noise": ("noise", True), "aim": ("sharp", False),
 }
 # A fix must not make these worse.
 GUARDS: Final[dict[str, tuple[str, ...]]] = {
     "glare": ("clip_lo",), "blur": ("noise",), "under": ("noise", "clip_hi"),
-    "over": ("clip_lo",), "noise": ("luma",),
+    "over": ("clip_lo",), "noise": ("luma",), "aim": ("noise",),
 }
 
 
@@ -98,7 +109,7 @@ def candidates(problem: str, scene: str, levers: dict[str, Lever],
         if lever is None or name in blocked:
             continue
         if name == "touch_focus":
-            out.append(Action(name, sign * lever.step, 0.5, 0.5))  # the engine aims it at the sharpest-loss tile
+            out.append(Action(name, sign * lever.step, lever.default, lever.default))  # the middle of the frame unless the model says
         else:
             out.append(Action(name, sign * lever.step))
     return tuple(out)

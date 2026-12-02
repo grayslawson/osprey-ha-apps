@@ -17,9 +17,9 @@ from typing import Any, Final
 
 from PIL import Image, ImageChops
 
-from third_party.raptor_vision import labels as rv_labels
-from third_party.raptor_vision.geometry import rasterize
-from third_party.raptor_vision.types import Region
+from ..third_party.raptor_vision import labels as rv_labels
+from ..third_party.raptor_vision.geometry import rasterize
+from ..third_party.raptor_vision.types import Region
 
 from . import survey_plan as sp
 

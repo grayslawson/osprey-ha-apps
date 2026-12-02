@@ -24,17 +24,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Final
 
-import adoption
-import arbitration
-import events
-import media
-import ptz
-import snapshots
-from presets import MAX_PRESETS_PER_CAMERA, PresetStore, is_home
+from . import adoption
+from . import arbitration
+from . import events
+from . import media
+from . import ptz
+from . import snapshots
+from .presets import MAX_PRESETS_PER_CAMERA, PresetStore, is_home
 from unifiwire import ws
 from unifiwire import envelope
 from unifiwire.envelope import CAMERA, HELLO, PARAM_AGREEMENT, TIME_SYNC, Envelope, Ids, decode
-from model import Camera, Codec, Position, Preset
+from .model import Camera, Codec, Position, Preset
 
 CONTROL_PORT: Final = 7442
 READ_SIZE: Final = 65536
@@ -1357,6 +1357,33 @@ class Controller:
             camera.presets[slot] = preset
             self._persist_presets(camera)
         return slot
+
+    def restore_presets(self, mac: str, presets: list[Preset]) -> str | None:
+        """Write a set of presets to the camera, then record them. None on success, else why not.
+
+        If the camera refuses one, the slots already written go back to what they held and our
+        table is left alone, so a failed restore changes nothing we remember.
+        """
+        session = self._ptz_session(mac)
+        camera = self.cameras.get(mac)
+        if session is None or camera is None:
+            return "the camera's PTZ channel is not connected"
+        with self._presets_lock:
+            previous = dict(camera.presets)
+        if len(previous.keys() | {p.index for p in presets}) > MAX_PRESETS_PER_CAMERA:
+            return "the restore would exceed the preset table size"
+        written: list[int] = []
+        for preset in presets:
+            if self._request_acked(session, ptz.PRESET, ptz.configure(preset)) is False:
+                for slot in written:
+                    if slot in previous:
+                        self._request_acked(session, ptz.PRESET, ptz.configure(previous[slot]))
+                return f"the camera refused preset {preset.name!r} in slot {preset.index}"
+            written.append(preset.index)
+        with self._presets_lock:
+            camera.presets.update({p.index: p for p in presets})
+            self._persist_presets(camera)
+        return None
 
     def remove_preset(self, mac: str, index: int) -> bool:
         """Forget a preset.

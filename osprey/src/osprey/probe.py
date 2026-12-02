@@ -25,8 +25,8 @@ from typing import Any, Final
 from unifiwire import discovery
 from unifiwire.envelope import HELLO, PARAM_AGREEMENT
 
-import model
-from version import get_version
+from . import model
+from .version import get_version
 
 BUNDLE_VERSION: Final = 1
 DISCOVERY_PORT: Final = 10001
