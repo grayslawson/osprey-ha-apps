@@ -1,47 +1,178 @@
 name: Sync the add-on
 
 # Home Assistant reads an app repository from the root of a Git repository, so
-# the add-on lives in this repository rather than in the Osprey repository.
-# The mirror is refreshed on a schedule and on demand; a release does not
-# have to publish here, because the add-on image is built by the Osprey
-# release workflow and pulled by the pinned tag in config.yaml.
+# the add-ons live here rather than in grayslawson/osprey.
+#
+# - osprey/ tracks the latest published release tag (never main), so a manifest
+#   never references an unpublished GHCR image tag.
+# - osprey-edge/ tracks the latest immutable nightly-YYYYMMDD pre-release when
+#   one exists.
 on:
   schedule:
     - cron: "23 5 * * *"
   workflow_dispatch:
+    inputs:
+      channel:
+        description: "Channel(s) to sync"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - stable
+          - edge
+      ref:
+        description: "Optional upstream tag override (e.g. v0.9.0b8 or nightly-20261230)"
+        required: false
+        type: string
+  repository_dispatch:
+    types:
+      - osprey-release
+      - osprey-nightly
 
 permissions:
   contents: write
+
+concurrency:
+  group: sync-ha-apps
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --disable-pip-version-check --no-cache-dir pyyaml
+
+      - name: Resolve upstream release and nightly tags
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_REF: ${{ inputs.ref }}
+          DISPATCH_TAG: ${{ github.event.client_payload.tag_name || github.event.client_payload.tag }}
+          DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+        run: python3 scripts/resolve-releases.py
+
       # actions/checkout requires `path` to stay inside $GITHUB_WORKSPACE, so
       # upstream is checked out here (ignored by .gitignore) and moved into
       # $RUNNER_TEMP before sync and `git add -A`.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout upstream stable/beta release tag
+        if: steps.resolve.outputs.sync_stable == 'true' && steps.resolve.outputs.stable_tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: grayslawson/osprey
           path: upstream
-          ref: main
+          ref: ${{ steps.resolve.outputs.stable_tag }}
           persist-credentials: false
-      - name: Mirror the add-on and the application source
+
+      - name: Mirror stable/beta add-on (osprey/)
+        if: steps.resolve.outputs.sync_stable == 'true' && steps.resolve.outputs.stable_tag != ''
+        env:
+          STABLE_TAG: ${{ steps.resolve.outputs.stable_tag }}
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/upstream"
           mv upstream "$RUNNER_TEMP/upstream"
           "$RUNNER_TEMP/upstream/scripts/sync-ha-apps.sh" "$RUNNER_TEMP/upstream" .
-      - name: Commit the mirror
+          echo "Mirrored osprey/ from ${STABLE_TAG}."
+
+      - name: Checkout upstream nightly release tag
+        if: steps.resolve.outputs.sync_edge == 'true' && steps.resolve.outputs.edge_tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: grayslawson/osprey
+          path: upstream
+          ref: ${{ steps.resolve.outputs.edge_tag }}
+          persist-credentials: false
+
+      - name: Mirror nightly add-on (osprey-edge/)
+        if: steps.resolve.outputs.sync_edge == 'true' && steps.resolve.outputs.edge_tag != ''
+        env:
+          EDGE_TAG: ${{ steps.resolve.outputs.edge_tag }}
+          EDGE_VERSION: ${{ steps.resolve.outputs.edge_version }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/upstream"
+          mv upstream "$RUNNER_TEMP/upstream"
+          nightly_ver="$EDGE_VERSION"
+          if [[ -z "$nightly_ver" ]]; then
+            upstream_ver="$(tr -d '[:space:]' < "$RUNNER_TEMP/upstream/VERSION")"
+            if [[ "$upstream_ver" =~ \.dev[0-9]+$ ]]; then
+              nightly_ver="$upstream_ver"
+            elif [[ -f "$RUNNER_TEMP/upstream/scripts/bump_version.py" ]]; then
+              nightly_ver="$(python3 -c 'import pathlib, re, sys; m = re.search(r"\b(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?\.dev\d+)\b", pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(m.group(1)) if m else None' "$RUNNER_TEMP/upstream/scripts/bump_version.py" || true)"
+            fi
+          fi
+          if [[ -z "$nightly_ver" ]]; then
+            echo "Could not determine PEP 440 nightly version for ${EDGE_TAG}; skipping osprey-edge/." >&2
+            exit 0
+          fi
+          bash scripts/sync-edge-addon.sh "$RUNNER_TEMP/upstream" . "$nightly_ver"
+          echo "Mirrored osprey-edge/ from ${EDGE_TAG} (${nightly_ver})."
+
+      - name: Note when no nightly release exists yet
+        if: steps.resolve.outputs.sync_edge == 'true' && steps.resolve.outputs.edge_tag == ''
+        run: echo "No published nightly-* release found in grayslawson/osprey yet; skipping osprey-edge/."
+
+      - name: Validate repository before committing
+        run: python3 scripts/validate-repo.py
+
+      - name: Commit, push, and tag stable release
+        env:
+          STABLE_TAG: ${{ steps.resolve.outputs.stable_tag }}
+          STABLE_VERSION: ${{ steps.resolve.outputs.stable_version }}
+          EDGE_TAG: ${{ steps.resolve.outputs.edge_tag }}
+          EDGE_VERSION: ${{ steps.resolve.outputs.edge_version }}
         run: |
           set -euo pipefail
           git add -A
-          if git diff --cached --quiet; then
-            echo 'The add-on is already up to date.'
-            exit 0
+          committed=false
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            parts=()
+            if [[ -n "$STABLE_TAG" ]]; then
+              parts+=("osprey@${STABLE_TAG}")
+            fi
+            if [[ -n "$EDGE_TAG" ]]; then
+              parts+=("edge@${EDGE_TAG}")
+            fi
+            if [[ ${#parts[@]} -gt 0 ]]; then
+              msg="chore: sync the Osprey add-on ($(IFS=', '; echo "${parts[*]}"))"
+            else
+              msg="chore: sync the Osprey add-on"
+            fi
+            git commit -m "$msg"
+            git push
+            committed=true
+          else
+            echo 'The add-on repository is already up to date.'
           fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'chore: sync the Osprey add-on'
-          git push
+
+          # Create an immutable annotated tag whenever osprey/config.yaml's version
+          # does not yet have a matching osprey-v<version> tag.
+          if [[ -f osprey/config.yaml ]]; then
+            current_ver="$(python3 -c 'import yaml; print(yaml.safe_load(open("osprey/config.yaml"))["version"])')"
+            tag_name="osprey-v${current_ver}"
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag_name}" >/dev/null 2>&1; then
+              echo "Tag ${tag_name} already exists on origin."
+            else
+              if [[ "$committed" == "false" ]]; then
+                git config user.name 'github-actions[bot]'
+                git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              fi
+              git tag -a "$tag_name" -m "Osprey Home Assistant add-on v${current_ver}"
+              git push origin "$tag_name"
+              echo "Created and pushed tag ${tag_name}."
+            fi
+          fi
