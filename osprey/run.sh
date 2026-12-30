@@ -58,6 +58,8 @@ for SERVICE in ONVIF RTSP; do
     chown osprey:osprey "/data/osprey/${LOWER}-password"
     export "OSPREY_${SERVICE}_USERNAME=${USER_NAME:-osprey}"
     export "OSPREY_${SERVICE}_PASSWORD_FILE=/data/osprey/${LOWER}-password"
+  else
+    rm -f "/data/osprey/${LOWER}-password"
   fi
 done
 unset SECRET
@@ -81,6 +83,7 @@ if [ "$(get_option assist)" = "true" ]; then
   install -d -o osprey -g osprey -m 0700 /data/assist
   # The Supervisor's MQTT broker, if the Mosquitto app (or another) is installed. The password goes
   # straight to a 0600 file; assist-config.py only ever sees the file's name.
+  rm -f /data/assist/mqtt.json /data/assist/mqtt-password
   if [ -n "${SUPERVISOR_TOKEN:-}" ]; then
     (umask 077; python3 - /data/assist "${OSPREY_SUPERVISOR_URL:-http://supervisor}" <<'PY' || true
 import json, os, sys, urllib.request
@@ -104,9 +107,11 @@ PY
     (
       # Assist needs the token Osprey writes on its first start; retry until it exists.
       while :; do
-        [ -s /data/osprey/assist-token ] && /usr/bin/setpriv --reuid=osprey --regid=osprey --init-groups \
-          env OSPREY_ASSIST_CONFIG=/data/assist/osprey-assist.json \
-          python3 -m osprey.assist.cli run
+        if [ -s /data/osprey/assist-token ]; then
+          /usr/bin/setpriv --reuid=osprey --regid=osprey --init-groups \
+            env OSPREY_ASSIST_CONFIG=/data/assist/osprey-assist.json \
+            python3 -m osprey.assist.cli run || true
+        fi
         sleep 10
       done
     ) &

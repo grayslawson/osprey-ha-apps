@@ -1,14 +1,14 @@
 # Release builds use the repository root as the Docker build context:
 #   docker build -f homeassistant/addon/osprey/Dockerfile .
 # Home Assistant's builder publishes the resulting per-architecture image.
-ARG BUILD_FROM=python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
+ARG BUILD_FROM=python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 FROM ${BUILD_FROM}
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     PYTHONPATH=/opt/osprey/pyunifiwire/src:/opt/osprey/src
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates ffmpeg tini \
+    && apt-get install --yes --no-install-recommends ca-certificates ffmpeg openssl tini \
     && rm -rf /var/lib/apt/lists/* \
  && printf '%s\n' \
       'paho-mqtt==2.1.0 --hash=sha256:6db9ba9b34ed5bc6b6e3812718c7e06e2fd7444540df2455d2c51bd58808feee' \
