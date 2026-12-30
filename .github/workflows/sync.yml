@@ -17,14 +17,22 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # actions/checkout requires `path` to stay inside $GITHUB_WORKSPACE, so
+      # upstream is checked out here (ignored by .gitignore) and moved into
+      # $RUNNER_TEMP before sync and `git add -A`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: grayslawson/osprey
           path: upstream
           ref: main
+          persist-credentials: false
       - name: Mirror the add-on and the application source
-        run: upstream/scripts/sync-ha-apps.sh upstream .
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/upstream"
+          mv upstream "$RUNNER_TEMP/upstream"
+          "$RUNNER_TEMP/upstream/scripts/sync-ha-apps.sh" "$RUNNER_TEMP/upstream" .
       - name: Commit the mirror
         run: |
           set -euo pipefail
